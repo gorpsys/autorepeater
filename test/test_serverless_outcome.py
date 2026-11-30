@@ -23,7 +23,6 @@ def fixture_one_shot(monkeypatch):
     prepared = PreparedStrategy(lambda _source: sentinel.strategy, sentinel.source, 'offline')
     engine = create_autospec(AutoRepeater, instance=True, spec_set=True)
     monkeypatch.setenv('INVEST_TOKEN', 'credential-marker')
-    monkeypatch.setattr(runner_module, 'configure_local_logging', lambda: None)
     monkeypatch.setattr(serverless, 'configure_yc_logging', lambda: None)
     monkeypatch.setattr(serverless, 'prepare_strategy', lambda *_args: prepared)
     with (

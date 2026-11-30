@@ -33,8 +33,6 @@ def fixture_wiring(monkeypatch):
     monkeypatch.setattr(application, 'SandboxClient', sandbox)
     report = create_autospec(application.print_all_portfolio, spec_set=True)
     monkeypatch.setattr(application, 'print_all_portfolio', report)
-    monkeypatch.setattr(application, 'configure_local_logging',
-                        create_autospec(application.configure_local_logging, spec_set=True))
     strategy = create_autospec(Strategy, instance=True, spec_set=True)
     return SimpleNamespace(production=production, sandbox=sandbox, report=report,
                            prepared=PreparedStrategy(lambda _: strategy, None, 'synthetic'))
@@ -72,7 +70,7 @@ def test_sandbox_wiring_selection_and_shared_adapters(wiring, mode, selection, d
     assert executor.client is client
     assert engine.return_value.mock_calls == [
         call.set_debug(debug), call.mainflow('dst') if mode == 'run' else call.sync_accounts('dst')]
-    assert wiring.report.call_args_list == ([call(client)] if mode == 'run' else [])
+    wiring.report.assert_not_called()
 
 
 @pytest.mark.parametrize('mode', ['run', 'run_sync'])

@@ -608,6 +608,7 @@ def test_finite_entrypoints_propagate_readiness_failures(case, clock, entrypoint
                          return_value=case.strategy), \
             patch.object(serverless, 'prepare_strategy', autospec=True, spec_set=True,
                          return_value=prepared), \
+            patch.object(serverless, 'configure_yc_logging', autospec=True, spec_set=True), \
             patch.object(serverless, 'print_launch', autospec=True, spec_set=True):
         with pytest.raises(expected):
             if entrypoint == 'run_sync':
@@ -639,6 +640,7 @@ def test_finite_entrypoints_finish_one_real_pass_without_subscribing(
                          return_value=case.strategy), \
             patch.object(serverless, 'prepare_strategy', autospec=True, spec_set=True,
                          return_value=prepared) as prepare, \
+            patch.object(serverless, 'configure_yc_logging', autospec=True, spec_set=True), \
             patch.object(serverless, 'print_launch', autospec=True, spec_set=True):
         if entrypoint == 'run_sync':
             runner.Runner('synthetic', prepared, 'dst', runner.RunnerParams(False)).run_sync()

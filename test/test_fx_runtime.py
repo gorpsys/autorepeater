@@ -217,8 +217,11 @@ def test_launch_environment_selects_fx_pair_through_real_runner(
                     application.Runner, 'run', application.Runner.run_sync):
                 main.main()
         elif entrypoint == 'cloud':
-            with patch.object(serverless, 'prepare_strategy', autospec=True,
-                              spec_set=True, return_value=prepared):
+            with (
+                patch.object(serverless, 'configure_yc_logging', autospec=True, spec_set=True),
+                patch.object(serverless, 'prepare_strategy', autospec=True,
+                             spec_set=True, return_value=prepared),
+            ):
                 serverless.handler({'queryStringParameters': {
                     'algoritm': 'ACCOUNT', 'src': 'synthetic', 'dst': 'dst'}}, None)
         else:
@@ -230,10 +233,15 @@ def test_launch_environment_selects_fx_pair_through_real_runner(
             example = example.partition('### Один локальный проход')[2]
             example = example.partition("<<'PY'\n")[2].partition('\nPY\n')[0]
             assert example
-            with patch('autorepeater.strategies.prepare_strategy', autospec=True,
-                       spec_set=True, return_value=prepared):
+            with (
+                patch('autorepeater.logging_config.configure_local_logging',
+                      autospec=True, spec_set=True) as configure_logging,
+                patch('autorepeater.strategies.prepare_strategy', autospec=True,
+                      spec_set=True, return_value=prepared),
+            ):
                 # pylint: disable=exec-used
                 exec(compile(example, __file__, 'exec'), {})
+            configure_logging.assert_called_once_with()
     assert state.held == 1
     assert [call.kwargs['instrument_id'] for call in client.orders.post_order.call_args_list
             ] == ['cny-rub', 'C']

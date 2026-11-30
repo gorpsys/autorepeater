@@ -952,7 +952,7 @@ with patch('socket.socket.connect', side_effect=AssertionError('network forbidde
             patch.object(runner, 'TInvestExecutionData', return_value=execution), \
             patch.object(runner, 'TInvestOrderExecutor', return_value=executor), \
             patch.object(runner, 'print_all_portfolio'), \
-            patch.object(runner, 'configure_local_logging'), \
+            patch.object(main, 'configure_local_logging', autospec=True), \
             patch('autorepeater.serverless.configure_yc_logging'), \
             patch.dict('os.environ', {'INVEST_TOKEN': 'offline'}):
         sys.argv = ['main.py', '--algoritm', 'ARCHIVE_INDEPENDENT', '-s', 'independent-source',

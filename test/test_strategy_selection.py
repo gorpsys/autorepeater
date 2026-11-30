@@ -119,9 +119,8 @@ def test_prepared_config_does_not_reload_after_file_mutation(documents, consumer
     documents('one.json')
     prepared = strategies.prepare_strategy('INDEX', 'GOOD')
     documents('one.json', reserve='0.02')
-    with patch.object(runner_module, 'configure_local_logging'), \
-            patch.object(index_config, 'read_index_document',
-                         side_effect=AssertionError('creation must not read files')):
+    with patch.object(index_config, 'read_index_document',
+                      side_effect=AssertionError('creation must not read files')):
         strategy = (strategies.create_strategy(prepared) if consumer == 'create'
                     else runner_module.Runner('token', prepared, 'dst').strategy)
     assert strategy.config.reserve == Decimal('0.01')
@@ -303,7 +302,7 @@ def test_launch_prepares_and_warns_once(documents, tmp_path, monkeypatch, caplog
     with patch.object(index_config, 'read_index_document',
                       wraps=index_config.read_index_document) as read, \
             patch.object(runner_module, 'Client', autospec=True) as client, \
-            patch.object(runner_module, 'configure_local_logging'), \
+            patch.object(cli, 'configure_local_logging', autospec=True), \
             patch.object(serverless, 'configure_yc_logging'), \
             patch.object(runner_module, 'print_all_portfolio'), \
             patch.object(runner_module.Runner, '_create_repeater', autospec=True) as engine:

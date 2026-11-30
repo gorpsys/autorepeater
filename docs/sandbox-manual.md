@@ -122,6 +122,8 @@ Python, а не `main.py`. Для COMPOSITE задайте `COMPOSITE_CONFIG_DIR
 ```bash
 .venv/bin/python -m scripts.sandbox_token -- .venv/bin/python - <<'PY'
 import os
+
+from autorepeater.logging_config import configure_local_logging
 from autorepeater.runner import Runner, RunnerParams
 from autorepeater.strategies import prepare_strategy
 
@@ -129,6 +131,7 @@ debug = os.environ["SANDBOX_DEBUG"]
 if debug not in ("0", "1"):
     raise ValueError("SANDBOX_DEBUG must be 0 or 1")
 
+configure_local_logging()
 Runner(
     token=os.environ["SANDBOX_TOKEN"],
     prepared_strategy=prepare_strategy(
@@ -140,6 +143,8 @@ Runner(
 ).run_sync()
 PY
 ```
+
+В примере вызывающий код настраивает логирование перед подготовкой стратегии.
 
 Приложение читает виртуальный счёт и котировки, строит и проверяет план,
 показывает `Target`, `Policy`, `Intent`, `Execution: debug=True`, но не отправляет

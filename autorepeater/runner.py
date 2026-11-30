@@ -10,7 +10,6 @@ from t_tech.invest.sandbox.client import SandboxClient
 from t_tech.invest.services import Services
 
 from autorepeater.execution import ExecutionOutcome
-from autorepeater.logging_config import configure_local_logging
 from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
 from autorepeater.repeater import AutoRepeater
 from autorepeater.tinvest_account_overview import print_all_portfolio
@@ -22,6 +21,19 @@ from autorepeater.tinvest_execution_data import TInvestExecutionData
 from autorepeater.order_execution import TInvestOrderExecutor
 from autorepeater.execution_market import ExecutionMarket
 from autorepeater.fx import validate_pair_uids
+
+
+def _create_sdk_client(token: str, *, sandbox: bool) -> Client:
+    """Select the SDK endpoint and apply the shared unary deadline."""
+    client_class = SandboxClient if sandbox else Client
+    target = INVEST_GRPC_API_SANDBOX if sandbox else INVEST_GRPC_API
+    return client_class(token=token, target=target, interceptors=[UnaryDeadlineInterceptor()])
+
+
+def run_account_overview(token: str) -> None:
+    """Open a read-only overview on the production endpoint used by the CLI."""
+    with _create_sdk_client(token, sandbox=False) as client:
+        print_all_portfolio(client)
 
 
 def _unique_pair_uids(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -67,17 +79,15 @@ class Runner:
         self.params = params if params is not None else RunnerParams.from_environment()
         self.strategy = create_strategy(prepared_strategy)
         self.dst = dst
-        configure_local_logging()
 
     def run(self) -> None:
-        """run mainflow for server variant"""
+        """Run the local trading flow when a destination is configured."""
+        if not self.dst:
+            print_missing_destination('run')
+            return
         with self._create_client() as client:
-            print_all_portfolio(client)
             autorepeater = self._create_repeater(client)
-            if self.dst:
-                autorepeater.mainflow(self.dst)
-            else:
-                print_missing_destination('run')
+            autorepeater.mainflow(self.dst)
 
     def run_sync(self) -> ExecutionOutcome | None:
         """Run one finite sync with the explicitly selected SDK endpoint."""
@@ -90,10 +100,7 @@ class Runner:
 
     def _create_client(self) -> Client:
         """Keep every service on one endpoint with finite unary deadlines."""
-        client_class = SandboxClient if self.sandbox else Client
-        target = INVEST_GRPC_API_SANDBOX if self.sandbox else INVEST_GRPC_API
-        return client_class(token=self.token, target=target,
-                            interceptors=[UnaryDeadlineInterceptor()])
+        return _create_sdk_client(self.token, sandbox=self.sandbox)
 
     def _create_repeater(self, client: Services) -> AutoRepeater:
         """Apply the same risk parameters in both launch modes."""
