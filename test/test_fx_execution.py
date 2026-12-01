@@ -6,15 +6,17 @@ import logging
 from types import SimpleNamespace
 from test.test_fx_funding import NOW, market
 from test.test_order_plan import destination, leaf, parent, rules
-from unittest.mock import call, create_autospec
+from unittest.mock import call, create_autospec, patch
 
 import pytest
 
 from autorepeater.cash_facts import MoneyAmount, OrderAmounts, SecurityQuote, SecurityQuoteUnit
-from autorepeater.cash_pools import CashPools
+from autorepeater.cash_pools import CashPools, reconcile_sale_cash
 from autorepeater import execution as execution_module
 from autorepeater import execution_market as market_module
-from autorepeater.execution import ExecutionReceipt, OrderExecutionError, OrderExecutor
+from autorepeater.execution import (
+    ExecutionReceipt, OrderExecutionError, OrderExecutor, _sale_currencies, _sale_proceeds,
+)
 from autorepeater.execution_data import ExecutionData
 from autorepeater.execution_market import ExecutionMarket, _Ledger, _credit_sales, _purchase_cash
 from autorepeater.fx_data import FxData
@@ -50,7 +52,7 @@ def runtime():
     fx.get_quote.side_effect = lambda pair: snapshot.quotes[pair.base_currency]
     fx.get_trade_rules.side_effect = lambda account, pair: rules(pair.uid, lot=pair.lot_size)[
         pair.uid]
-    native = {'C': ('cny', D(60)), 'U': ('usd', D('.1'))}
+    native = {'C': ('cny', D(60)), 'C2': ('cny', D(60)), 'U': ('usd', D('.1'))}
     books.get_security_quote.side_effect = lambda uid: SecurityQuote(
         native.get(uid, ('rub', D(450)))[0], native.get(uid, ('rub', D(450)))[1],
         native.get(uid, ('rub', D(450)))[1], SecurityQuoteUnit.MONEY_PER_PIECE)
@@ -119,7 +121,12 @@ def test_fx_fill_refreshes_real_native_caps_before_dependent_buy():
         order, '780' if order.uid == 'cny-rub' else '60',
         '1' if order.uid == 'cny-rub' else '.5',
         'rub' if order.uid == 'cny-rub' else 'cny')
-    result = broker.execute('dst', plan, data, executor, value)
+    with patch.object(_Ledger, 'change', autospec=True, spec_set=True,
+                      side_effect=_Ledger.change) as change:
+        result = broker.execute('dst', plan, data, executor, value)
+
+    assert change.call_args_list[0].args[1:] == ({(): {'rub': D(781)}}, {(): {'cny': D(65)}})
+    assert change.call_args_list[1].args[1:] == ({(): {'cny': D('60.5')}}, {})
     assert (result.state, result.stage, result.reason) == (
         'FINISHED', 'finished', 'queue_completed')
     assert [item.uid for item in result.receipts] == ['cny-rub', 'C']
@@ -276,8 +283,17 @@ def test_purchase_failure_logs_owner_bounds_and_remaining_uids(caplog):
         leaf(target={'A': D(1), 'GOLD': D(1)}, budget='1000', floor='100'),
         own=rules('A', 'GOLD'))
     executor.submit_order.side_effect = lambda account, order: receipt(order, '995', '6')
-    with caplog.at_level(logging.INFO, logger='tinkoffBot'):
-        assert len(broker.execute('dst', plan, data, executor, value).receipts) == 1
+    with (caplog.at_level(logging.INFO, logger='tinkoffBot'),
+          patch.object(market_module, '_purchase_cash', autospec=True, spec_set=True,
+                       side_effect=_purchase_cash) as cash):
+        outcome = broker.execute('dst', plan, data, executor, value)
+    intent = executor.submit_order.call_args.args[1]
+    assert (outcome.state, outcome.stage, outcome.reason, outcome.receipts) == (
+        'PARTIAL', 'after_buy', 'purchase_cash_rejected', (receipt(intent, '995', '6'),))
+    ledger = cash.call_args.args[0]
+    assert ledger.cash is plan.funding.cash
+    assert ledger.limits == {(): D(900)}
+    executor.submit_order.assert_called_once_with('dst', intent)
     assert 'reason=owner_native_cash_exceeded' in caplog.text
     assert 'capacity_rub=900.0' in caplog.text
     assert 'planning_cost_rub=450.0' in caplog.text
@@ -526,7 +542,12 @@ def test_reverse_exchange_finances_only_rub_paper():
     data.get_trade_rules.return_value = rules('R', buy=1)
     executor.submit_order.side_effect = lambda account, order: receipt(
         order, '552' if order.uid == 'cny-rub' else '450', '1' if order.side == 'SELL' else '5')
-    result = broker.execute('dst', plan, data, executor, value).receipts
+    with patch.object(_Ledger, 'change', autospec=True, spec_set=True,
+                      side_effect=_Ledger.change) as change:
+        result = broker.execute('dst', plan, data, executor, value).receipts
+
+    assert change.call_args_list[0].args[1:] == ({(): {'cny': D(46)}}, {(): {'rub': D(551)}})
+    assert change.call_args_list[1].args[1:] == ({(): {'rub': D(455)}}, {})
     assert [(item.uid, item.side) for item in result] == [('cny-rub', 'SELL'), ('R', 'BUY')]
     assert executor.submit_order.call_args_list[0].args[1].lots == 46
     assert executor.submit_order.call_count == 2
@@ -561,9 +582,45 @@ def test_shared_later_sale_cannot_launder_earlier_unknown_isolated_proceeds():
     ledger = _Ledger(CashPools({(0,): {}, (1,): {}}),
                      {(0,): {'A': D(0)}, (1,): {}, (): {'B': D(0)}}, {})
     snapshot = replace(plan.snapshot, available_cash={'rub': D(1000)})
-    assert _credit_sales(plan, ledger, [receipt(intent) for intent in plan.sells], snapshot)
+    sales = _sale_proceeds(plan, [receipt(intent) for intent in plan.sells], _sale_currencies(plan))
+    assert _credit_sales(plan, ledger, sales, snapshot)
     assert ledger.cash.total('rub') == 0
     assert value.fx is plan.snapshot.fx_snapshot and broker is not None
+
+
+@pytest.mark.parametrize('duplicate_cash', [
+    {'rub': D(0), 'RUB': D(60)}, {'RUB': D(60), 'rub': D(0)},
+])
+def test_native_executor_passes_full_sale_facts_and_rejects_duplicates(duplicate_cash):
+    """Confirmed native and RUB facts stay in receipt order and currency."""
+    _, _, plan, _, _, _, _ = setup_plan(
+        leaf(target={'R': D(1)}, budget='200', sell=True),
+        cash={}, holdings={'B': D(1), 'C': D(1)},
+        own={**rules('C', currency='cny'), **rules('B', 'R')})
+    plan = replace(plan, rules={**plan.rules, **rules('C', currency='CNY')})
+    rub_sale, cny_sale = plan.sells
+    ledger = _Ledger(CashPools({(): {}}), {(): {'B': D(0), 'C': D(0)}}, {})
+    snapshot = replace(plan.snapshot, available_cash={'rub': D(60), 'cny': D(10)})
+    rub_fill = replace(receipt(rub_sale), cash={'rub': D(60)})
+    cny_fill = replace(receipt(cny_sale), cash={'RUB': D(0), 'CnY': D(10)})
+    with patch.object(market_module, 'reconcile_sale_cash', autospec=True, spec_set=True,
+                      side_effect=reconcile_sale_cash) as credit:
+        assert _credit_sales(plan, ledger, _sale_proceeds(
+            plan, [rub_fill, cny_fill], _sale_currencies(plan)), snapshot)
+    rub_fact, fact = credit.call_args.args[-1]
+    assert rub_fact.pieces == rub_sale.pieces and rub_fact.amount() == D(60)
+    assert fact.currency == 'cny' and fact.amount() == D(10)
+    assert list(fact.cash.items()) == [('rub', D(0)), ('cny', D(10))]
+    assert fact.pieces == cny_sale.pieces
+    assert cny_fill.cash == {'RUB': D(0), 'CnY': D(10)}
+    assert ledger.cash.amount((), 'cny') == D(10)
+    assert ledger.cash.amount((), 'rub') == D(60)
+
+    original = ledger.cash
+    duplicate = replace(cny_fill, cash=duplicate_cash)
+    with pytest.raises(ValueError, match='duplicate cash currency'):
+        _sale_proceeds(plan, [rub_fill, duplicate], _sale_currencies(plan))
+    assert ledger.cash is original
 
 
 @pytest.mark.parametrize('failure_type', [None, OrderExecutionError, TimeoutError])
@@ -828,8 +885,11 @@ def test_fx_cash_bound_cannot_spend_more_than_owner_or_synthesize_free_currency(
         plan.snapshot, available_cash={'rub': D(0), 'cny': D(69)})
     data.get_trade_rules.return_value = rules('C', currency='cny', buy=1)
     executor.submit_order.side_effect = lambda account, order: receipt(order, total, fee)
-    result = broker.execute('dst', plan, data, executor, value).receipts
-    assert len(result) == 1
+    result = broker.execute('dst', plan, data, executor, value)
+    intent = executor.submit_order.call_args.args[1]
+    assert (result.state, result.stage, result.reason, result.receipts) == (
+        'PARTIAL', 'after_exchange', 'cash_attribution_unavailable',
+        (receipt(intent, total, fee),))
     executor.submit_order.assert_called_once()
     data.get_destination.assert_called_once_with('dst', valuation=value)
 

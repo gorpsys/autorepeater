@@ -6,6 +6,7 @@ from decimal import Decimal as D
 import pytest
 
 from autorepeater import order_plan, purchase_plan
+from autorepeater.cash_pools import initial_rub_cash_pools
 from autorepeater.execution_data import ActiveOrder, ExecutionSnapshot, TradeRules
 from autorepeater.fx import FxSnapshot
 from autorepeater.fx_funding import FundingInputs
@@ -75,6 +76,24 @@ def test_fractional_sellers_form_one_physical_lot():
     assert isinstance(intent, OrderIntent)
     assert intent == OrderIntent('X', 'SELL', 1, 10, {(0,): D('7.5'), (1,): D('2.5')})
     assert exact_sum(intent.pieces.values()) == D(intent.lots * intent.lot_size)
+
+
+def test_nested_leaf_values_exact_fractional_holdings_before_allocating_cash():
+    """Only the leaf reserve affects spending, and even subprecision pieces cost money."""
+    path = (0, 0)
+    child = leaf(path, {'X': D('1.25'), 'Y': D(100)}, budget='1000', floor='100')
+    inner = replace(parent((child,)), path=(0,), budget=D(1500), cash_floor=D(600))
+    tree = replace(parent((inner,)), budget=D(2000), cash_floor=D(1100))
+    holdings = {'X': D('1.25'), 'Y': D('1e-30')}
+    snapshot = replace(destination(holdings, cash='1000'), budget=tree.budget,
+                       fx_snapshot=FxSnapshot({}, datetime(2026, 10, 15, tzinfo=timezone.utc)))
+    plan = build_order_plan(tree, snapshot, {path: holdings}, {'X': D(576), 'Y': D(2)},
+                            rules('X', 'Y'), funding=FundingInputs())
+
+    expected_limit = D('179.999999999999999999999999999998')
+    assert plan.money == plan.funding.spending_limits == {path: expected_limit}
+    assert plan.funding.cash.balances == {path: {'rub': D('279.999999999999999999999999999998')}}
+    assert plan.buys == (OrderIntent('Y', 'BUY', 89, 1, {path: D(89)}),)
 
 
 def opposing_virtual_changes_plan():
@@ -365,3 +384,31 @@ def test_floor_fix_keeps_real_cash_and_own_money_caps(cash, cap, expected):
     result = build_order_plan(tree, destination(cash=cash), {(): {}}, {'X': D(450)},
                               {'X': replace(rules('X')['X'], buy_money_amount=D(cap))})
     assert sum(item.lots for item in result.buys) == expected
+
+
+@pytest.mark.parametrize('rub_buy_lots,rub_buy_money,assigned,unassigned', [
+    (1, (70, 90), 45, 50), (0, (70, 90), 0, 140), (1, (0, 0), 0, 140),
+])
+def test_initial_rub_pools_use_maximum_applicable_cap(
+        rub_buy_lots, rub_buy_money, assigned, unassigned):
+    """Only executable RUB rules cap the preview, leaving the rest unassigned."""
+    tree = parent((leaf((0,), {'A': D(1)}), leaf((1,), {'B': D(1)})))
+    snapshot = destination(cash='140')
+    own = {
+        'A': replace(rules('A', buy=rub_buy_lots)['A'], buy_money_amount=D(rub_buy_money[0])),
+        'B': replace(rules('B', buy=rub_buy_lots)['B'], buy_money_amount=D(rub_buy_money[1])),
+        'C': rules('C', currency='cny')['C'],
+        'D': replace(rules('D')['D'], api_trade_available=False),
+        'E': replace(rules('E')['E'], bestprice_order_available=False),
+    }
+    limits = {(0,): D(100), (1,): D(100)}
+    pools = initial_rub_cash_pools(snapshot, own, limits)
+    result = build_order_plan(tree, snapshot, {(0,): {}, (1,): {}},
+                              {'A': D(40), 'B': D(40)}, own)
+
+    assert result.money == dict.fromkeys(limits, D(assigned))
+    assert pools.balances == {path: {'rub': value} for path, value in result.money.items()}
+    assert not pools.protected
+    assert pools.unassigned_cash(snapshot.available_cash) == {'rub': D(unassigned)}
+    assert pools.total('rub') + D(unassigned) == snapshot.available_cash['rub']
+    assert [order.uid for order in result.buys] == (['A', 'B'] if assigned else [])
