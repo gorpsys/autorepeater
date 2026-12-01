@@ -6,7 +6,7 @@ import logging
 from types import SimpleNamespace
 from test.test_fx_funding import NOW, market
 from test.test_order_plan import destination, leaf, parent, rules
-from unittest.mock import call, create_autospec
+from unittest.mock import call, create_autospec, patch
 
 import pytest
 
@@ -14,6 +14,7 @@ from autorepeater.cash_facts import MoneyAmount, OrderAmounts, SecurityQuote, Se
 from autorepeater.cash_pools import CashPools
 from autorepeater import execution as execution_module
 from autorepeater import execution_market as market_module
+from autorepeater import order_plan
 from autorepeater.execution import ExecutionReceipt, OrderExecutionError, OrderExecutor
 from autorepeater.execution_data import ExecutionData
 from autorepeater.execution_market import ExecutionMarket, _Ledger, _credit_sales, _purchase_cash
@@ -127,6 +128,32 @@ def test_fx_fill_refreshes_real_native_caps_before_dependent_buy():
     assert all(not item.cash for item in result.receipts)
     data.get_destination.assert_called_with('dst', valuation=value)
     data.get_trade_rules.assert_called_with('dst', ['C'])
+
+
+@pytest.mark.parametrize('with_demand', [False, True])
+def test_native_trade_check_only_reports_sales_without_demands(with_demand, caplog):
+    """Conditional demand short-circuits SELL, otherwise both SELL reasons are emitted."""
+    holdings = {'B': D('1.5'), 'A': D(1)}
+    target = {'B': D(1), **({'C': D(1)} if with_demand else {})}
+    own = {**rules('B'), **rules('C', currency='cny', buy=0)}
+    sale_steps = order_plan._iter_sale_steps  # pylint: disable=protected-access
+    with (
+        caplog.at_level('INFO', logger='tinkoffBot'),
+        patch.object(order_plan, '_iter_sale_steps', autospec=True, spec_set=True,
+                     side_effect=sale_steps) as calculate_sales,
+    ):
+        result = ExecutionMarket.needs_trading(
+            leaf(target=target, sell=True), destination(holdings), {(): holdings},
+            {'A': D(1), 'B': D(1), 'C': D(1)}, own)
+    assert result is with_demand
+    if with_demand:
+        calculate_sales.assert_not_called()
+    else:
+        calculate_sales.assert_called_once()
+    assert caplog.messages == ([] if with_demand else [
+        'Defer SELL UID A: currency or API/BESTPRICE unavailable',
+        'Defer SELL residual UID B: physical lot/ownership/own cap',
+    ])
 
 
 @pytest.mark.parametrize('status', ['NEW', 'PARTIALLYFILL'])
@@ -677,7 +704,7 @@ def test_sell_fill_with_closed_fx_leaves_unfunded_buy_delta():
 
 @pytest.mark.parametrize('change', [{'limits_ready': False}, {'active_orders': ('active',)},
                                     {'quantities': {'other': D(1)}}])
-def test_post_fx_blocking_or_position_drift_defers_without_retry(change, monkeypatch):
+def test_post_fx_blocking_or_position_drift_defers_without_retry(change, monkeypatch, caplog):
     """A currency fill never relaxes the old physical/readiness guards."""
     broker, value, plan, data, executor, _, _ = setup_plan()
     data.get_destination.return_value = replace(
@@ -685,7 +712,15 @@ def test_post_fx_blocking_or_position_drift_defers_without_retry(change, monkeyp
     data.get_trade_rules.return_value = rules('C', currency='cny', buy=1)
     executor.submit_order.side_effect = lambda account, order: receipt(order, '828')
     monkeypatch.setattr('autorepeater.execution_market.SETTLEMENT_TIMEOUT', 0)
-    assert len(broker.execute('dst', plan, data, executor, value).receipts) == 1
+    with caplog.at_level('INFO', logger='tinkoffBot'):
+        assert len(broker.execute('dst', plan, data, executor, value).receipts) == 1
+    stages = ('refresh', 'planning') if 'quantities' not in change else ()
+    assert [message for message in caplog.messages if message.startswith('Defer execution:')] == [
+        'Defer execution: active orders or unavailable/blocked limits; '
+        f'stage={stage} limits_ready={change.get("limits_ready", True)} '
+        f'active_orders={len(change.get("active_orders", ()))} '
+        'available_cash={rub: 172.0, cny: 69.0}'
+        for stage in stages]
     executor.submit_order.assert_called_once()
 
 
@@ -793,15 +828,20 @@ def test_unknown_scoped_sale_defers_neighbor_but_keeps_preexisting_owner_money()
 
 
 @pytest.mark.parametrize('change', [{'limits_ready': False}, {'active_orders': ('pending',)}])
-def test_initial_unreadiness_never_submits_or_reads_fx_execution(change):
+def test_initial_unreadiness_never_submits_or_reads_fx_execution(change, caplog):
     """The established readiness barrier precedes even fresh FX execution reads."""
     broker, value, plan, data, executor, fx, _ = setup_plan()
     plan = replace(plan, snapshot=replace(plan.snapshot, **change))
     fx.get_quote.reset_mock()
-    outcome = broker.execute('dst', plan, data, executor, value)
+    with caplog.at_level('INFO', logger='tinkoffBot'):
+        outcome = broker.execute('dst', plan, data, executor, value)
     assert (outcome.state, outcome.stage, outcome.reason) == (
         'DEFERRED', 'before_sales', 'snapshot_not_ready')
     assert not outcome.receipts
+    assert caplog.messages == [
+        'Defer execution: active orders or unavailable/blocked limits; '
+        f'stage=planning limits_ready={plan.snapshot.limits_ready} '
+        f'active_orders={len(plan.snapshot.active_orders)} available_cash={{rub: 1000.0}}']
     executor.submit_order.assert_not_called()
     fx.get_quote.assert_not_called()
 

@@ -7,10 +7,14 @@ import logging
 import subprocess
 import sys
 from test.test_autorepeater import client_tinvest
+from test.test_account_currency import position as portfolio_position
+from test.test_index_instrument_selection import instrument, selection_case
+from test.test_order_execution import receipt
+from test.test_repeater_lifecycle import fixture_case, fixture_clock
 from test.test_runtime_policy import fixture_runtime
 from test.test_strategy_contract import EndOfTestStream, fixture_launch
 from test.test_order_plan import destination, leaf, rules
-from unittest.mock import call, patch
+from unittest.mock import call, create_autospec, patch
 
 import pytest
 from grpc import StatusCode
@@ -23,15 +27,20 @@ from autorepeater import (
 )
 from autorepeater.logging_config import LOGGER_NAME
 from autorepeater.portfolio import TargetPortfolio
-from autorepeater.strategy_data import InstrumentType, PortfolioEntry, PositionEvent
-from autorepeater.execution import (
-    ExecutionOutcome, ExecutionReceipt, ExecutionState, OrderExecutionError,
+from autorepeater.index_strategy import IndexStrategy
+from autorepeater.strategy_data import (
+    DataAccessError, InstrumentType, PortfolioEntry, PortfolioSnapshot, PositionEvent,
 )
-from autorepeater.execution_data import ExecutionDataError
-from autorepeater.repeater import AutoRepeater
+from autorepeater.strategy_plan import AllocationProfile
+from autorepeater.execution import (
+    ExecutionOutcome, ExecutionReceipt, ExecutionState, OrderExecutionError, OrderExecutor,
+    execute_plan,
+)
+from autorepeater.execution_data import ActiveOrder, ExecutionData, ExecutionDataError
+from autorepeater.repeater import AccountNotReadyError, AutoRepeater
 from autorepeater.order_plan import _sale_inputs, build_order_plan
 
-__all__ = ['client_tinvest', 'fixture_runtime', 'fixture_launch']
+__all__ = ['client_tinvest', 'fixture_case', 'fixture_clock', 'fixture_runtime', 'fixture_launch']
 
 
 @pytest.fixture(name='execution')
@@ -321,6 +330,208 @@ def test_invalid_log_level_fails_clearly_before_logging_changes(configure, value
 
 def _reject_json_constant(value):
     raise ValueError(f'non-standard JSON constant: {value}')
+
+
+@pytest.fixture(name='cloud_records')
+def fixture_cloud_records(capsys, monkeypatch):
+    """Read cumulative stderr from the real cloud handler, even inside a port call."""
+    root = logging.getLogger()
+    app = logging_config.logger
+    root_level, app_level = root.level, app.level
+    monkeypatch.setattr(root, 'handlers', list(root.handlers))
+    for candidate in root.manager.loggerDict.values():
+        if isinstance(candidate, logging.Logger):
+            monkeypatch.setattr(candidate, 'handlers', list(candidate.handlers))
+    monkeypatch.setattr(app, 'propagate', app.propagate)
+    monkeypatch.setattr(app, 'disabled', app.disabled)
+    monkeypatch.setenv('LOG_LEVEL', 'INFO')
+    records = []
+
+    def read():
+        for line in capsys.readouterr().err.splitlines():
+            records.append(json.loads(line, parse_constant=_reject_json_constant))
+        return list(records)
+
+    try:
+        yield read
+    finally:
+        root.setLevel(root_level)
+        app.setLevel(app_level)
+
+
+BUY_DEFERRAL = 'Defer purchases: no funded executable underweight lot'
+INDEX_CHOICE_PREFIXES = ('Skipping index', 'Multiple API-tradable index', 'Selected index')
+
+
+def assert_cloud_reasons(read, path, prefixes, expected):
+    """Check message, level and order, and save the entire selected JSON records."""
+    records = [row for row in read() if row['message'].startswith(prefixes)]
+    assert [(row['message'], row['level']) for row in records] == expected
+    assert all(row['logger'] == LOGGER_NAME for row in records)
+    (path / 'c12-parity.json').write_text(
+        json.dumps(records, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+
+
+@pytest.mark.parametrize('limits_ready', [False, True], ids=['limits', 'active-order'])
+@pytest.mark.usefixtures('clock')
+def test_cloud_conditional_planning_readiness(case, cloud_records, limits_ready, tmp_path):
+    """The full destination can lose readiness after the preliminary probe passed."""
+    active = (ActiveOrder('old', 'X', 'NEW', 1, 0),) if limits_ready else ()
+    case.execution.get_destination.return_value = replace(
+        destination(), limits_ready=limits_ready, active_orders=active)
+    logging_config.configure_yc_logging()
+    with pytest.raises(AccountNotReadyError, match='account became not ready after preflight'):
+        case.engine.sync_accounts('dst')
+    prefix = 'Defer execution: active orders or unavailable/blocked limits; '
+    expected = (f'{prefix}stage=planning limits_ready={limits_ready} active_orders={len(active)} '
+                'available_cash={rub: 100.0}')
+    assert_cloud_reasons(cloud_records, tmp_path, prefix, [(expected, 'INFO')])
+    assert case.execution.mock_calls == [
+        call.get_readiness('dst', timeout=30), call.get_destination('dst')]
+    assert case.data.mock_calls == [call.begin_snapshot()]
+    assert not case.strategy.mock_calls and not case.executor.mock_calls
+
+
+def cloud_sell_case(case, holdings, target, trade_rules):
+    """Use the real pass with a complete destination and the specified own SELL limits."""
+    positions = tuple(portfolio_position(uid, quantity=str(quantity), price='1')
+                      for uid, quantity in holdings.items())
+    uids = sorted(holdings.keys() | target.keys())
+    case.execution.get_destination.return_value = replace(
+        destination(holdings), portfolio=PortfolioSnapshot(positions))
+    case.execution.get_trade_rules.return_value = trade_rules
+    case.strategy.allocation_profile.return_value = AllocationProfile(
+        dict.fromkeys(uids, Decimal(1) / len(uids)), dict.fromkeys(uids, Decimal(1)), Decimal(0))
+    case.strategy.build_plan.side_effect = lambda _, context: replace(
+        leaf(target=target, sell=True), positions=context.positions)
+
+
+@pytest.mark.usefixtures('clock')
+def test_cloud_conditional_sale_before_failure(case, cloud_records, monkeypatch, tmp_path):
+    """Unavailable A is reported before the only fault injected into permitted B."""
+    holdings = {'B': Decimal(2), 'A': Decimal(1)}
+    cloud_sell_case(case, holdings, {'B': Decimal(1)}, rules('B'))
+    case.engine.set_debug(False)
+    message = 'Defer SELL UID A: currency or API/BESTPRICE unavailable'
+    failure = ValueError('B sale calculation failed')
+
+    def fail(_strategy, ownership, uid):
+        assert uid == 'B' and ownership == {(): holdings}
+        assert [row['message'] for row in cloud_records()].count(message) == 1
+        raise failure
+
+    monkeypatch.setattr(order_plan, '_sale_capacities', fail)
+    logging_config.configure_yc_logging()
+    with pytest.raises(ValueError) as caught:
+        case.engine.sync_accounts('dst')
+    assert caught.value is failure
+    assert_cloud_reasons(cloud_records, tmp_path, 'Defer SELL', [(message, 'INFO')])
+    assert case.execution.mock_calls == [
+        call.get_readiness('dst', timeout=30.0), call.get_destination('dst'),
+        call.get_trade_rules('dst', ['A', 'B']),
+    ]
+    assert not case.executor.mock_calls
+
+
+def test_cloud_conditional_residual_sale(case, cloud_records, tmp_path):
+    """A one-lot preview keeps the residual, followed by the empty BUY reason."""
+    cloud_sell_case(case, {'X': Decimal(20)}, {'Y': Decimal(1)},
+                    rules('X', 'Y', lot=10, sell=1))
+    logging_config.configure_yc_logging()
+    assert not case.engine.sync_accounts('dst').receipts
+    assert_cloud_reasons(cloud_records, tmp_path, ('Defer SELL', 'Defer purchases:'), [
+        ('Defer SELL residual UID X: physical lot/ownership/own cap', 'INFO'),
+        (BUY_DEFERRAL, 'INFO'),
+    ])
+    messages = [row['message'] for row in cloud_records()]
+    assert [item for item in messages if item.startswith(('Intent UID', 'Preview BUY'))] == [
+        'Intent UID X side=SELL lots=1 pieces={(): 10.0}']
+    assert not case.executor.mock_calls
+
+
+@pytest.mark.parametrize('after_fill', [False, True], ids=['initial', 'after-fill'])
+def test_cloud_conditional_empty_buy(cloud_records, after_fill, tmp_path):
+    """A fresh empty queue has one reason, even after a confirmed BUY and refresh."""
+    target = ({'A': Decimal('.5'), 'B': Decimal(1), 'C': Decimal(1)} if after_fill
+              else {'A': Decimal(2)})
+    own = rules(*target, buy=1 if after_fill else 0)
+    plan = build_order_plan(leaf(target=target), destination(), {(): {}},
+                            dict.fromkeys(target, Decimal(1)), own)
+    data = create_autospec(ExecutionData, instance=True, spec_set=True)
+    executor = create_autospec(OrderExecutor, instance=True, spec_set=True)
+    assert [intent.uid for intent in plan.buys] == (['B', 'C'] if after_fill else [])
+    if after_fill:
+        data.get_destination.return_value = destination({'B': Decimal(1)})
+        data.get_trade_rules.return_value = {'B': own['B']}
+        executor.submit_order.return_value = receipt(plan.buys[0])
+    logging_config.configure_yc_logging()
+    before_execution = cloud_records()
+    outcome = execute_plan('dst', plan, data, executor)
+    messages = [row['message'] for row in cloud_records()]
+    assert BUY_DEFERRAL not in [row['message'] for row in before_execution]
+    assert_cloud_reasons(cloud_records, tmp_path, 'Defer purchases:', [(BUY_DEFERRAL, 'INFO')])
+    if after_fill:
+        assert (outcome.state, outcome.stage, outcome.reason) == (
+            'FINISHED', 'finished', 'queue_completed')
+        assert outcome.receipts == (executor.submit_order.return_value,)
+        confirmed = next(item for item in messages if item.startswith(
+            'Confirmed order: uid=B side=BUY'))
+        assert messages.index(confirmed) < messages.index(BUY_DEFERRAL)
+        assert data.mock_calls == [
+            call.get_destination('dst'), call.get_trade_rules('dst', ['A', 'B', 'C'])]
+        assert executor.mock_calls == [call.submit_order('dst', plan.buys[0])]
+    else:
+        assert (outcome.state, outcome.stage, outcome.reason) == (
+            'PARTIAL', 'finished', 'remaining_trade_delta')
+        assert not outcome.receipts and not data.mock_calls and not executor.mock_calls
+
+
+@pytest.mark.parametrize('preferred,rows,chosen,group', [
+    ('rub', ('retired', 'foreign', 'first', 'second'), 'first', ('first', 'second')),
+    ('rub', ('retired', 'foreign', 'first'), 'first', ()),
+    ('usd', ('retired', 'foreign', 'first', 'second'), 'foreign', ('foreign', 'first', 'second')),
+    ('rub', ('retired', 'second'), None, ()),
+], ids=['preferred-group', 'single-preferred', 'fallback-group', 'unavailable'])
+def test_cloud_conditional_index_choice(
+        case, cloud_records, tmp_path, preferred, rows, chosen, group):
+    """Choice records stay ordered and complete when the next price read fails."""
+    candidates = [
+        replace(instrument(uid, uid.upper(), uid != 'retired' and
+                           (uid != 'second' or chosen is not None)),
+                currency='CNY' if uid == 'foreign' else 'RUB')
+        for uid in rows]
+    strategy, data = selection_case(candidates)
+    strategy = IndexStrategy(replace(strategy.config, preferred_currency=preferred))
+    expected = [
+        (f'Skipping index candidate: GOLD uid={item.uid} class_code={item.class_code} '
+         'api_trade_available=False', 'INFO')
+        for item in candidates if not item.api_trade_available]
+    if group:
+        choices = ', '.join(f'{uid}/{uid.upper()}' for uid in group)
+        expected.append(('Multiple API-tradable index instruments: GOLD; '
+                         f'selected first uid={chosen} class_code={chosen.upper()}; '
+                         f'candidates: {choices}', 'WARN'))
+    if chosen:
+        expected.append((f'Selected index instrument: GOLD uid={chosen} '
+                         f'class_code={chosen.upper()} api_trade_available=True', 'INFO'))
+    failure = DataAccessError('prices unavailable')
+
+    def prices(uids):
+        assert uids == [chosen]
+        assert_cloud_reasons(cloud_records, tmp_path, INDEX_CHOICE_PREFIXES, expected)
+        raise failure
+
+    data.get_last_prices.side_effect = prices
+    logging_config.configure_yc_logging()
+    with pytest.raises(DataAccessError if chosen else ValueError) as caught:
+        AutoRepeater(strategy, data, case.execution, case.executor).sync_accounts('dst')
+    if chosen:
+        assert caught.value is failure
+    else:
+        assert str(caught.value).startswith('no index instrument: GOLD')
+        data.get_last_prices.assert_not_called()
+    assert_cloud_reasons(cloud_records, tmp_path, INDEX_CHOICE_PREFIXES, expected)
+    assert not case.executor.mock_calls
 
 
 def _cloud_records(script):

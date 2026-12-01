@@ -1,6 +1,7 @@
 """Yandex Cloud Functions entrypoint."""
 import os
 
+from autorepeater import reporting
 from autorepeater.logging_config import configure_yc_logging, logger
 from autorepeater.reporting import print_launch
 from autorepeater.runner import Runner
@@ -47,7 +48,7 @@ def handler(event, context):
         else os.environ.get('ALGORITM', DEFAULT_ALGORITM))
     default_src = DEFAULT_SRC if algoritm == DEFAULT_ALGORITM else None
     src = params['src'] if 'src' in params else os.environ.get('SRC_ACCOUNT', default_src)
-    prepared = prepare_strategy(algoritm, src)
+    prepared = prepare_strategy(algoritm, src, warn=reporting.print_config_warning)
     if 'dst' in params and (not isinstance(params['dst'], str) or not params['dst'].strip()):
         raise ValueError('dst must be a nonempty string')
     dst = get_param(params, 'dst', 'DST_ACCOUNT', DEFAULT_DST_ACCOUNT)

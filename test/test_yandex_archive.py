@@ -745,11 +745,11 @@ with patch('t_tech.invest.Client', side_effect=AssertionError('SDK client forbid
             ('INDEX_CONFIG_DIR', configs / 'indexes'),
             ('ACCOUNT_CONFIG_PATH', configs / 'settings/different-name.json')]:
             os.environ[variable] = os.path.relpath(path) if path_style == 'relative' else str(path)
-        with patch.object(reporting, 'print_config_warning') as warnings, \
-                patch.object(reporting, 'print_index_config_warning') as index_warnings, \
+        with patch.object(reporting, 'print_config_warning',
+                          autospec=True, spec_set=True) as warnings, \
                 patch.object(serverless, 'Runner', autospec=True) as launch:
             if scenario == 'valid':
-                prepared = prepare_strategy('COMPOSITE', 'ARCHIVE_ROOT')
+                prepared = prepare_strategy('COMPOSITE', 'ARCHIVE_ROOT', warn=warnings)
                 nested = create_strategy(prepared)
                 assert isinstance(nested, CompositeStrategy)
                 middle, = nested.children
@@ -772,18 +772,19 @@ with patch('t_tech.invest.Client', side_effect=AssertionError('SDK client forbid
                 assert target.quantities == {'gold': Decimal('49'), 'share': Decimal('46.50')}
                 assert target.prices == {'gold': Decimal('10'), 'share': Decimal('10')}
                 messages = [item.args[0] for item in warnings.call_args_list]
-                assert len(messages) == 9, messages
+                assert len(messages) == 11, messages
                 for name in ('invalid-foreign.json', 'malformed.json', 'duplicate strategy name'):
-                    assert sum(name in message for message in messages) == 3, messages
-                assert len(index_warnings.call_args_list) == 2
-                assert 'invalid-foreign.json' in index_warnings.call_args_list[0].args[0]
-                assert 'malformed.json' in index_warnings.call_args_list[1].args[0]
+                    assert sum(name in message for message in messages[:9]) == 3, messages
+                assert 'invalid-foreign.json' in messages[9]
+                assert 'malformed.json' in messages[10]
+                warnings.reset_mock()
                 launch.return_value.run_sync.return_value = no_execution
                 result = handler.handler({'queryStringParameters': {
                     'algoritm': 'COMPOSITE', 'src': 'ARCHIVE_ROOT',
                     'dst': 'destination', 'token': 'test-token'}}, None)
                 assert result['body'] == 'Success sync, ARCHIVE_ROOT destination!'
                 assert result['headers']['X-Execution-Outcome'] == 'NOOP'
+                assert [item.args[0] for item in warnings.call_args_list] == messages
                 launch.assert_called_once_with(
                     token='test-token', prepared_strategy=prepared, dst='destination')
                 assert launch.return_value.method_calls == [call.run_sync()]

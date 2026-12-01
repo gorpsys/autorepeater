@@ -8,9 +8,10 @@ import pytest
 
 from autorepeater.account_strategy import AccountStrategy, PreparedAccountSource
 from autorepeater.composite_strategy import CompositeStrategy, CompositeSnapshot
+from autorepeater.diagnostic_facts import AmbiguousOwnership, consume_steps
 from autorepeater.index_strategy import IndexQuote, IndexStrategy, _index_price
 from autorepeater.strategy_allocation import (
-    attribute_positions, build_marks, combine_profiles, normalize_profile,
+    attribute_position_steps, attribute_positions, build_marks, combine_profiles, normalize_profile,
     proportional_split, recovered_capital, position_value,
 )
 from autorepeater.strategy_plan import AllocationProfile, exact_sum
@@ -23,8 +24,8 @@ def profile(exposures, reserve='0', prices=None):
                              prices or {uid: D(100) for uid in exposures}, D(reserve))
 
 
-def test_shared_uid_fractional_attribution_and_warning(caplog):
-    """Claims .30/.10 give 7.5/2.5, with one destination mark."""
+def test_shared_uid_fractional_attribution_is_silent(caplog):
+    """Claims .30/.10 give 7.5/2.5 with one destination mark and no logging."""
     profiles = (profile({'X': '.5'}), profile({'X': '.25'}))
     positions = (position(),)
     marks = build_marks(positions, profiles)
@@ -33,8 +34,23 @@ def test_shared_uid_fractional_attribution_and_warning(caplog):
     assert not result.unassigned
     assert position_value(result.children[0], marks) == 750
     assert recovered_capital(result.children[0], profiles[0], marks) == 1500
-    assert 'X' in caplog.text and '(2, 0)' in caplog.text and '7.5' in caplog.text
-    assert all(record.levelname == 'WARNING' for record in caplog.records)
+    assert not caplog.records
+
+
+def test_attribution_steps_emit_only_shared_positions_in_input_order():
+    """Facts keep position order when unique and unassigned holdings intervene."""
+    positions = tuple(position(uid) for uid in ('Z', 'U', 'old', 'A'))
+    profiles = (profile({'A': '.3', 'Z': '.3', 'U': '.4'}), profile({'A': '.3', 'Z': '.3'}))
+    marks = build_marks(positions, profiles)
+    weights = (D('.5'), D('.5'))
+    facts = []
+    result = consume_steps(attribute_position_steps(positions, profiles, weights, marks),
+                           facts.append)
+    assert result == attribute_positions(positions, profiles, weights, marks)
+    shares = (((0,), D('.15'), D(5)), ((1,), D('.15'), D(5)))
+    assert facts == [AmbiguousOwnership('Z', shares), AmbiguousOwnership('A', shares)]
+    assert [entry.uid for entry in result.children[0]] == ['Z', 'U', 'A']
+    assert result.unassigned == {'old': D(10)}
 
 
 def test_nested_parent_quantity_single_and_unassigned():

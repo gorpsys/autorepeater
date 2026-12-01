@@ -2,9 +2,10 @@
 from dataclasses import replace
 from time import monotonic, sleep
 
+from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.execution import (
     ExecutionOutcome, ExecutionState, OrderExecutionError, OrderExecutor,
-    _record_confirmed_receipts, execute_plan,
+    _record_confirmed_receipts, execute_plan, ready_with_diagnostics,
 )
 from autorepeater.execution_data import (
     AccountReadiness, ExecutionData, ExecutionDataError, ExecutionSnapshot,
@@ -12,10 +13,13 @@ from autorepeater.execution_data import (
 from autorepeater.execution_market import ExecutionMarket
 from autorepeater.logging_config import logger
 from autorepeater.order_plan import (
-    OrderPlan, build_prepared_order_plan, prepare_order_preview, ready,
+    OrderPlan, build_prepared_order_plan_steps, prepare_order_preview,
 )
 from autorepeater.pass_planning import finalize_strategy_plan, prepare_strategy_context
-from autorepeater.strategy_contract import Strategy, validate_event_accounts, validate_strategy
+from autorepeater.strategy_contract import (
+    Strategy, iter_strategy_plan, iter_strategy_snapshot, validate_event_accounts,
+    validate_strategy,
+)
 from autorepeater.strategy_data import DataAccessError, StrategyData
 from autorepeater.valuation import Valuation
 from autorepeater import reporting
@@ -80,7 +84,7 @@ class AutoRepeater:
                            dst_account_id, valuation=valuation))
         if valuation is not None and destination.fx_snapshot is not valuation.fx:
             raise ValueError('destination must share the pass FX snapshot')
-        if not ready(destination):
+        if not ready_with_diagnostics(destination):
             raise AccountNotReadyError('account became not ready after preflight')
         return destination
 
@@ -112,14 +116,18 @@ class AutoRepeater:
             if valuation is not None:
                 valuation.begin_pass()
             destination = self._load_destination(dst_account_id, valuation)
-            snapshot = self.strategy.load_snapshot(
-                self.data if valuation is None else valuation.strategy_data(self.data))
+            snapshot = consume_steps(
+                iter_strategy_snapshot(
+                    self.strategy,
+                    self.data if valuation is None else valuation.strategy_data(self.data)),
+                reporting.emit_diagnostic)
             if valuation is not None:
                 # Source discovery extends the same rates without revaluing the destination.
                 destination = replace(destination, fx_snapshot=valuation.fx)
             context, unassigned = prepare_strategy_context(
                 self.strategy.allocation_profile(snapshot), destination)
-            plan = self.strategy.build_plan(snapshot, context)
+            plan = consume_steps(iter_strategy_plan(self.strategy, snapshot, context),
+                                 reporting.emit_diagnostic)
             plan, ownership, uids = finalize_strategy_plan(plan, context, unassigned, destination)
             rules = self.execution_data.get_trade_rules(dst_account_id, uids)
             ownership, money = prepare_order_preview(
@@ -128,8 +136,9 @@ class AutoRepeater:
                 dst_account_id, valuation, uids, trading=self.market.needs_trading(
                     plan, destination, ownership, context.marks, rules))
                        if self.market is not None and valuation is not None else None)
-            orders = build_prepared_order_plan(
-                plan, destination, context.marks, rules, (ownership, money), funding=funding)
+            orders = consume_steps(build_prepared_order_plan_steps(
+                plan, destination, context.marks, rules, (ownership, money), funding=funding),
+                reporting.emit_diagnostic)
         except ValueError as error:
             logger.error('Rebalance rejected for destination %s: %s', dst_account_id, error)
             raise

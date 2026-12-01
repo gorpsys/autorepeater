@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import replace
 from decimal import Decimal as D
 import inspect
+import logging
 from types import SimpleNamespace
 from unittest.mock import Mock, call, create_autospec, patch
 
@@ -160,16 +161,20 @@ def test_fresh_money_and_caps_replan_no_fake_proceeds(caplog):
 
 
 def test_fresh_active_order_defers_buys(caplog):
-    """fresh active order defers buys."""
-    executor = Mock()
-    caplog.set_level('INFO', logger='tinkoffBot')
+    """Each executed readiness check reports its own stage after confirmed sales."""
+    executor = create_autospec(OrderExecutor, instance=True, spec_set=True)
     executor.submit_order.side_effect = lambda _account, intent: receipt(intent)
-    data = Mock()
+    data = create_autospec(ExecutionData, instance=True, spec_set=True)
     data.get_destination.return_value = replace(destination(), active_orders=('old',))
-    assert len(execute_plan('offline', sale_plan(), data, executor).receipts) == 2
-    assert 'stage=before_buys limits_ready=True active_orders=1' in caplog.text
+    with caplog.at_level('INFO', logger='tinkoffBot'):
+        assert len(execute_plan('offline', sale_plan(), data, executor).receipts) == 2
+    assert [message for message in caplog.messages if message.startswith('Defer execution:')] == [
+        'Defer execution: active orders or unavailable/blocked limits; '
+        f'stage={stage} limits_ready=True active_orders=1 available_cash={{rub: 100.0}}'
+        for stage in ('refresh', 'after_sales', 'before_buys')]
     assert 'stage=before_buys confirmed_sells=2 confirmed_buys=0' in caplog.text
     assert 'side=BUY' not in caplog.text
+    data.get_destination.assert_called_once_with('offline')
     data.get_trade_rules.assert_not_called()
 
 
@@ -269,6 +274,13 @@ def test_buy_settlement_timeout_preserves_one_confirmed_buy(clock, caplog):
     assert clock.call_args_list == [call(2), call(2), call(1)]
     assert 'stage=after_buy timeout=5' in caplog.text
     assert 'stage=between_buys confirmed_sells=0 confirmed_buys=1' in caplog.text
+    assert [(record.levelno, record.message) for record in caplog.records
+            if record.message.startswith('Defer execution:')] == [
+        (logging.INFO,
+         'Defer execution: active orders or unavailable/blocked limits; '
+         f'stage={stage} limits_ready=False active_orders=0 available_cash={{rub: 100.0}}')
+        for stage in ['refresh', 'after_buy'] * 3 + ['between_buys']
+    ]
 
 
 @pytest.mark.parametrize('initial_status', ['NEW', 'PARTIALLYFILL'])
@@ -521,16 +533,21 @@ def test_next_buy_defers_if_money_or_readiness_changes(fresh):
     assert len(execute_plan('offline', plan, data, executor).receipts) == 1
 
 
-def test_initial_active_old_order_stops_next_independent_pass():
+def test_initial_active_old_order_stops_next_independent_pass(caplog):
     """initial active old order stops next independent pass."""
     plan = replace(sale_plan(), snapshot=replace(destination(), active_orders=('old',)))
     executor = create_autospec(OrderExecutor, instance=True, spec_set=True)
     data = create_autospec(ExecutionData, instance=True, spec_set=True)
-    result = execute_plan('offline', plan, data, executor)
+    with caplog.at_level('INFO', logger='tinkoffBot'):
+        result = execute_plan('offline', plan, data, executor)
     assert (result.state, result.stage, result.reason) == (
         'DEFERRED', 'before_sales', 'snapshot_not_ready')
     assert not result.receipts
     assert not data.mock_calls and not executor.mock_calls
+    assert [(record.levelno, record.message) for record in caplog.records
+            if record.message.startswith('Defer execution:')] == [
+        (logging.INFO, 'Defer execution: active orders or unavailable/blocked limits; '
+         'stage=before_sales limits_ready=True active_orders=1 available_cash={rub: 100.0}')]
 
 
 def test_sale_position_attribution_remains_fixed_after_refresh():

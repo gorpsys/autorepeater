@@ -288,12 +288,15 @@ ALGORITM=INDEX SRC_ACCOUNT=MY_INDEX DST_ACCOUNT='<id_назначения>' ONE_
 import os
 
 from autorepeater.logging_config import configure_local_logging
+from autorepeater.reporting import print_config_warning
 from autorepeater.runner import Runner, RunnerParams
 from autorepeater.strategies import prepare_strategy
 
 debug = {"1": True, "0": False}[os.environ["ONE_SHOT_DEBUG"]]
 configure_local_logging()
-prepared = prepare_strategy(os.environ["ALGORITM"], os.environ["SRC_ACCOUNT"])
+prepared = prepare_strategy(
+    os.environ["ALGORITM"], os.environ["SRC_ACCOUNT"], warn=print_config_warning,
+)
 outcome = Runner(
     token=os.environ["INVEST_TOKEN"],
     prepared_strategy=prepared,
@@ -980,8 +983,13 @@ SDK — библиотека для обращения к брокеру. Ада
 ### Подготовка стратегии
 
 Торговый CLI, облако и совместимый обзор с конфигом один раз вызывают
-`prepare_strategy(algoritm, src)` до чтения токена. Результат `PreparedStrategy` хранит фабрику создания,
-подготовленные данные и имя источника для вывода (`source_display`).
+`prepare_strategy(algoritm, src, warn=...)` до чтения токена и передают
+`reporting.print_config_warning`. Этот обработчик получает предупреждения
+каталогов ACCOUNT, INDEX и COMPOSITE, включая дочерние конфиги. При прямом
+вызове `prepare_strategy` или `select_*_config` передайте `warn` для того же
+вывода. Вызов без `warn` пропускает предупреждения встроенного каталога.
+Правила выбора и ошибки действуют в обоих случаях. `PreparedStrategy` хранит
+фабрику создания, подготовленные данные и имя источника (`source_display`).
 
 `Runner(token, prepared_strategy, dst, params=RunnerParams(debug=False))`
 создаёт стратегию и проверяет, что её методы можно вызвать.
@@ -1006,11 +1014,18 @@ should_rebalance(event, dst_account_id) -> bool
   Его внутреннее устройство неизвестно родителю.
 - `allocation_profile` строит идеальные доли и цены.
 - `build_plan` строит план. Оба расчётных метода чистые:
-  без обращений к SDK, чтения API и торговли.
+  после снимка встроенные стратегии рассчитывают результат без обращений
+  к портам и логгерам.
 - `event_accounts` сообщает счета для подписки.
 - `should_rebalance` решает, нужно ли заново проверить стратегию по событию.
 
 `build_target` у листа — внутренний расчётчик, а не дополнительный общий метод.
+
+Оркестратор использует внутренние пары `load_snapshot` и `build_plan` со
+шагами диагностики, когда вызывает подтверждённую реализацию встроенного
+класса. При пользовательском переопределении оркестратор вызывает публичный
+метод. Переопределение с `super()` получает обычный результат встроенного
+метода без его диагностических фактов и может выводить собственные сообщения.
 
 | Объект | Поля и назначение |
 | --- | --- |
@@ -1039,7 +1054,7 @@ should_rebalance(event, dst_account_id) -> bool
 
 | Модули | Ответственность |
 | --- | --- |
-| *_config.py, config_catalog.py | Проверка схем, выбор конфигов и предупреждения |
+| *_config.py, config_catalog.py | Проверка схем, выбор конфигов и передача предупреждений обработчику |
 | strategy_contract.py, strategies.py | Пять методов стратегии, подготовка дерева, фабрики и реестр |
 | strategy_data.py, tinvest_strategy_data.py | Порт только для чтения `StrategyData`, собственные объекты данных (DTO), чтение исходных данных и потока событий через SDK |
 | *_strategy.py, strategy_budget.py, index_strategy.py | Снимки, профили, планы и чистые цели листьев |
@@ -1052,6 +1067,7 @@ should_rebalance(event, dst_account_id) -> bool
 | execution.py, execution_market.py, order_execution.py | Отправка, подтверждение сделок, ожидание и обновление торговых фактов |
 | repeater.py | AutoRepeater(strategy, data, execution_data, executor): порядок расчёта и обработка событий |
 | runner.py, grpc_deadline.py | Создание `Client` и адаптеров; таймаут отдельных запросов с одним ответом (unary RPC) — не более 10 секунд для CLI и облака |
+| diagnostic_facts.py | Типы диагностических фактов и потребление шагов |
 | reporting.py, display_data.py, money.py, portfolio.py | Чистый вывод из собственных DTO, Decimal-форматирование и общий TargetPortfolio |
 | tinvest_account_overview.py | Адаптер read-only обзора счетов для отдельного запуска через CLI |
 | tinvest_values.py, tinvest_diagnostics.py, logging_config.py | Общая прежняя units/nano-конверсия адаптеров, диагностика SDK и настройка логов |
@@ -1279,6 +1295,11 @@ Python logging выводит их в stderr. Файл логов автомат
 Логи CI и деплоя находятся отдельно: GitHub > Actions > нужный запуск > задание.
 Они не заменяют журнал выполнения торговой функции.
 
+Оркестратор и исполнитель передают в `reporting` диагностические факты по
+мере их появления. Так выводятся данные источника ACCOUNT, выбор инструмента
+INDEX, неоднозначное владение и причины отложения исполнения. Записи, уже
+выведенные к моменту отказа, остаются в журнале.
+
 INFO показывает:
 
 - На каком этапе остановилось исполнение.
@@ -1382,9 +1403,12 @@ Yandex Cloud Functions вызывает `handler.handler`,
 
 При штатном завершении формат ответа прежний: HTTP `200`, `text/plain`
 и тело `Success sync, <источник> <назначение>!`. Состояние прохода доступно
-в заголовке `X-Execution-Outcome`. Итоговая запись `Pass outcome` содержит
-состояние, этап, причину и число подтверждённых заявок. Фатальные ошибки
-по-прежнему пробрасываются, поэтому правила повтора таймера сохраняются.
+в заголовке `X-Execution-Outcome`. Корневой JSON-обработчик пишет в stderr
+поля `message`, `level` и `logger`. Запись `Launch` содержит `algoritm`, `src`
+и `dst` в сообщении. Штатная итоговая запись `Pass outcome` содержит `state`,
+`stage`, `reason` и число квитанций `confirmed_orders` по `ExecutionOutcome`.
+При фатальном отказе исключение пробрасывается, сохраняются уже выведенные
+записи и действуют правила повтора таймера.
 
 ### Своя облачная инфраструктура
 

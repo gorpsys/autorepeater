@@ -1,15 +1,17 @@
 """Physical intents and diagnostics for an already loaded execution snapshot."""
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from typing import Literal
 
-from autorepeater import reporting
 from autorepeater.cash_pools import allocate_money, cash_bound, spending_limits
+from autorepeater.diagnostic_facts import (
+    Fact, SaleDeferred, SnapshotDeferred, consume_steps, preserve_step_stop,
+)
 from autorepeater.execution_data import ExecutionSnapshot, TradeRules
 from autorepeater.fx_funding import FundingInputs, FundingPlan, build_funding_plan
 from autorepeater.order_intent import OrderIntent, take_pieces, validate_intent
-from autorepeater.purchase_plan import purchase_intents
+from autorepeater.purchase_plan import purchase_intent_steps
 from autorepeater.strategy_plan import (
     ZERO, StrategyPlan, TradeMode, allocate_floor, difference,
     exact_sum, finite_decimal, nodes, validate_map, validate_plan,
@@ -51,12 +53,12 @@ def order_snapshot_ready(snapshot: ExecutionSnapshot) -> bool:
     return bool(snapshot.limits_ready) and not snapshot.active_orders
 
 
-def ready(snapshot: ExecutionSnapshot, stage: str = 'planning') -> bool:
-    """Report the blockers that defer this trading phase."""
-    result = order_snapshot_ready(snapshot)
-    if not result:
-        reporting.print_order_snapshot_deferred(snapshot, stage)
-    return result
+def snapshot_deferral(snapshot: ExecutionSnapshot, stage: str) -> SnapshotDeferred | None:
+    """Capture loaded readiness blockers for this trading phase."""
+    if order_snapshot_ready(snapshot):
+        return None
+    return SnapshotDeferred(stage, snapshot.limits_ready, len(snapshot.active_orders),
+                            tuple(snapshot.available_cash.items()))
 
 
 def validate_rules(rules: dict[str, TradeRules]) -> None:
@@ -214,25 +216,30 @@ def _iter_sale_steps(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
 def sale_intents(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
                  ownership: dict[tuple[int, ...], dict[str, Decimal]],
                  rules: dict[str, TradeRules], *, native: bool = False) -> tuple[OrderIntent, ...]:
-    """Report each UID's deferral before calculating the next UID."""
-    return _sale_preview(strategy, snapshot, ownership, rules, native=native)[0]
+    """Calculate executable sales from loaded inputs."""
+    sales, _ = consume_steps(sale_preview_steps(
+        strategy, snapshot, ownership, rules, native=native))
+    return sales
 
 
-def _sale_preview(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
-                  ownership: dict[tuple[int, ...], dict[str, Decimal]],
-                  rules: dict[str, TradeRules], *, native: bool
-                  ) -> tuple[tuple[OrderIntent, ...], dict[str, Decimal]]:
-    result = []
-    deltas = {}
-    for uid, intent, reason, delta in _iter_sale_steps(
-            strategy, snapshot, ownership, rules, native=native):
-        if reason is not None:
-            reporting.print_sale_deferral(uid, reason)
-        if intent is not None:
-            result.append(intent)
-        if delta > ZERO:
-            deltas[uid] = delta
-    return tuple(result), deltas
+def sale_preview_steps(
+        strategy: StrategyPlan, snapshot: ExecutionSnapshot,
+        ownership: dict[tuple[int, ...], dict[str, Decimal]], rules: dict[str, TradeRules], *,
+        native: bool,
+) -> Generator[SaleDeferred, None, tuple[tuple[OrderIntent, ...], dict[str, Decimal]]]:
+    """Yield each deferral before calculating the next UID and return the preview."""
+    with preserve_step_stop():
+        result = []
+        deltas = {}
+        for uid, intent, reason, delta in _iter_sale_steps(
+                strategy, snapshot, ownership, rules, native=native):
+            if reason is not None:
+                yield SaleDeferred(uid, reason)
+            if intent is not None:
+                result.append(intent)
+            if delta > ZERO:
+                deltas[uid] = delta
+        return tuple(result), deltas
 
 
 def prepare_order_preview(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
@@ -276,9 +283,22 @@ def build_order_plan(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
                      marks: dict[str, Decimal], rules: dict[str, TradeRules], *,
                      funding: FundingInputs | None = None) -> OrderPlan:
     # pylint: disable=too-many-arguments
-    """Build and report the physical preview before calculating any conditional funding."""
-    prepared = prepare_order_preview(strategy, snapshot, ownership, marks, rules)
-    return build_prepared_order_plan(strategy, snapshot, marks, rules, prepared, funding=funding)
+    """Calculate the physical plan and optional conditional funding."""
+    return consume_steps(build_order_plan_steps(
+        strategy, snapshot, ownership, marks, rules, funding=funding))
+
+
+def build_order_plan_steps(
+        strategy: StrategyPlan, snapshot: ExecutionSnapshot,
+        ownership: dict[tuple[int, ...], dict[str, Decimal]],
+        marks: dict[str, Decimal], rules: dict[str, TradeRules], *,
+        funding: FundingInputs | None = None) -> Generator[Fact, None, OrderPlan]:
+    # pylint: disable=too-many-arguments
+    """Validate and prepare the inputs before calculating the physical preview."""
+    with preserve_step_stop():
+        prepared = prepare_order_preview(strategy, snapshot, ownership, marks, rules)
+        return (yield from build_prepared_order_plan_steps(
+            strategy, snapshot, marks, rules, prepared, funding=funding))
 
 
 def build_prepared_order_plan(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
@@ -286,13 +306,28 @@ def build_prepared_order_plan(strategy: StrategyPlan, snapshot: ExecutionSnapsho
                               prepared: PreparedOrderPreview, *,
                               funding: FundingInputs | None = None) -> OrderPlan:
     # pylint: disable=too-many-arguments
-    """Build and report intents from the result of prepare_order_preview."""
-    ownership, money = prepared
-    sells, buys, sell_deltas = (), (), {}
-    if ready(snapshot, stage='planning'):
-        sells, sell_deltas = _sale_preview(
-            strategy, snapshot, ownership, rules, native=funding is not None)
-        buys = purchase_intents(strategy, snapshot, ownership, marks, rules, money)
-    return finish_order_plan(strategy, snapshot, marks, rules,
-                             (ownership, money, sells, buys), funding=funding,
-                             sell_deltas=sell_deltas)
+    """Calculate intents from the result of prepare_order_preview."""
+    return consume_steps(build_prepared_order_plan_steps(
+        strategy, snapshot, marks, rules, prepared, funding=funding))
+
+
+def build_prepared_order_plan_steps(
+        strategy: StrategyPlan, snapshot: ExecutionSnapshot, marks: dict[str, Decimal],
+        rules: dict[str, TradeRules], prepared: PreparedOrderPreview, *,
+        funding: FundingInputs | None = None) -> Generator[Fact, None, OrderPlan]:
+    # pylint: disable=too-many-arguments
+    """Yield physical deferrals in order before validating optional funding."""
+    with preserve_step_stop():
+        ownership, money = prepared
+        sells, buys, sell_deltas = (), (), {}
+        deferred = snapshot_deferral(snapshot, 'planning')
+        if deferred is not None:
+            yield deferred
+        else:
+            sells, sell_deltas = yield from sale_preview_steps(
+                strategy, snapshot, ownership, rules, native=funding is not None)
+            buys = yield from purchase_intent_steps(
+                strategy, snapshot, ownership, marks, rules, money)
+        return finish_order_plan(strategy, snapshot, marks, rules,
+                                 (ownership, money, sells, buys), funding=funding,
+                                 sell_deltas=sell_deltas)

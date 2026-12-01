@@ -1,11 +1,11 @@
 """Local ACCOUNT settings, independent of index catalogs and the SDK."""
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from autorepeater import reporting
-from autorepeater.config_catalog import discover_candidates, select_candidate
+from autorepeater.config_catalog import discover_candidates, ignore_config_warning, select_candidate
 from autorepeater.config_json import read_config_document
 
 
@@ -82,8 +82,8 @@ def load_account_config(path: str | Path) -> AccountConfig:
     return validate_account_config(read_account_document(path))
 
 
-def select_account_config(name: str) -> AccountConfig:
+def select_account_config(name: str, *, warn: Callable[[str], None] | None = None) -> AccountConfig:
     """Select an exact name and isolate foreign errors through the shared catalog."""
     candidates = discover_candidates(
         _account_paths(), read_account_document, validate_account_config)
-    return select_candidate(candidates, name, reporting.print_config_warning)
+    return select_candidate(candidates, name, warn if warn is not None else ignore_config_warning)

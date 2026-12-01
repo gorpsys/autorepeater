@@ -1,16 +1,14 @@
 """Pure profile composition and fractional attribution of parent-owned positions."""
+from collections.abc import Generator
 from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
-import logging
 
+from autorepeater.diagnostic_facts import AmbiguousOwnership, consume_steps, preserve_step_stop
 from autorepeater.strategy_plan import (
     AllocationProfile, exact_product, exact_sum, finite_decimal, validate_path,
     validate_map, validate_positions, validate_profile,
 )
 from autorepeater.strategy_data import PortfolioEntry
-
-
-LOGGER = logging.getLogger('tinkoffBot')
 
 
 @dataclass(frozen=True)
@@ -140,26 +138,32 @@ def recovered_capital(positions, profile, marks):
     return position_value(positions, marks) / fraction
 
 
-def attribute_positions(positions, profiles, weights, marks, path=()):
+def attribute_positions(positions, profiles, weights, marks, path=()) -> PositionAttribution:
     """Split only this node's received quantities, without rounding virtual lots."""
-    validate_path(path)
-    validate_positions(positions, marks)
-    weights = component_weights(profiles, weights)
-    children = [[] for _ in profiles]
-    unassigned = {}
-    for entry in positions:
-        claims = [weight * profile.exposures.get(entry.uid, Decimal(0))
-                  for profile, weight in zip(profiles, weights)]
-        candidates = [index for index, claim in enumerate(claims) if claim > 0]
-        if not candidates:
-            unassigned[entry.uid] = entry.quantity
-            continue
-        parts = proportional_split(entry.quantity, [claims[index] for index in candidates])
-        for index, quantity in zip(candidates, parts):
-            children[index].append(replace(entry, quantity=quantity))
-        if len(candidates) > 1:
-            details = tuple((path + (index,), claims[index], quantity)
-                            for index, quantity in zip(candidates, parts))
-            LOGGER.warning('Ambiguous ownership UID %s: (path, coefficient, quantity) %s',
-                           entry.uid, details)
-    return PositionAttribution(tuple(tuple(child) for child in children), unassigned)
+    return consume_steps(attribute_position_steps(positions, profiles, weights, marks, path))
+
+
+def attribute_position_steps(positions, profiles, weights, marks, path=()
+                             ) -> Generator[AmbiguousOwnership, None, PositionAttribution]:
+    """Attribute each position and yield its shared ownership as soon as it is known."""
+    with preserve_step_stop():
+        validate_path(path)
+        validate_positions(positions, marks)
+        weights = component_weights(profiles, weights)
+        children = [[] for _ in profiles]
+        unassigned = {}
+        for entry in positions:
+            claims = [weight * profile.exposures.get(entry.uid, Decimal(0))
+                      for profile, weight in zip(profiles, weights)]
+            candidates = [index for index, claim in enumerate(claims) if claim > 0]
+            if not candidates:
+                unassigned[entry.uid] = entry.quantity
+                continue
+            parts = proportional_split(entry.quantity, [claims[index] for index in candidates])
+            for index, quantity in zip(candidates, parts):
+                children[index].append(replace(entry, quantity=quantity))
+            if len(candidates) > 1:
+                details = tuple((path + (index,), claims[index], quantity)
+                                for index, quantity in zip(candidates, parts))
+                yield AmbiguousOwnership(entry.uid, details)
+        return PositionAttribution(tuple(tuple(child) for child in children), unassigned)

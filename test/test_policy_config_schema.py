@@ -8,7 +8,7 @@ from unittest.mock import call, patch
 
 import pytest
 
-from autorepeater import account_config, composite_config, index_config, strategies
+from autorepeater import account_config, composite_config, index_config, reporting, strategies
 from autorepeater.composite_strategy import PreparedCompositeSource
 from autorepeater.index_strategy import IndexQuote, calculate_index_target
 from autorepeater.strategy_contract import UnsupportedSourceError
@@ -107,7 +107,7 @@ def test_real_catalog_foreign_errors_read_once_without_inferred_name(
                       side_effect=catalog.reader) as reads, \
             patch.object(catalog.module, catalog.validate.__name__, autospec=True, spec_set=True,
                          side_effect=catalog.validate) as validators:
-        selected = catalog.select('GOOD')
+        selected = catalog.select('GOOD', warn=reporting.print_config_warning)
     assert selected == catalog.validate(good)
     assert reads.call_args_list == [call(path) for path in sorted(
         (bad_path, good_path, broken_path))]
@@ -132,7 +132,7 @@ def test_real_catalog_unknown_parse_failure_has_no_selected_cause(
             patch.object(catalog.module, catalog.validate.__name__, autospec=True, spec_set=True,
                          side_effect=catalog.validate) as validator:
         with pytest.raises(UnsupportedSourceError) as caught:
-            catalog.select('MISSING')
+            catalog.select('MISSING', warn=reporting.print_config_warning)
     assert str(caught.value) == f'unsupported src: MISSING; problematic files: {path}'
     assert caught.value.__cause__ is None
     read.assert_called_once_with(path)
@@ -349,7 +349,8 @@ def test_account_foreign_errors_duplicates_and_discovery(tmp_path, monkeypatch, 
     (tmp_path / 'nested/ignored.json').write_text('{', encoding='utf-8')
     with patch.object(account_config, 'read_account_document',
                       wraps=account_config.read_account_document) as read:
-        prepared = strategies.prepare_strategy('ACCOUNT', 'NAMED')
+        prepared = strategies.prepare_strategy(
+            'ACCOUNT', 'NAMED', warn=reporting.print_config_warning)
         assert strategies.create_strategy(prepared).src == '00123'
     assert read.call_count == 4
     assert len(caplog.records) == 2

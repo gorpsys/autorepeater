@@ -1,8 +1,10 @@
 """Shared structural contract and runtime validation for strategies."""
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
+from types import MethodType
 from typing import Protocol, cast
 
+from autorepeater.diagnostic_facts import Fact, preserve_step_stop
 from autorepeater.strategy_plan import AllocationProfile, StrategyContext, StrategyPlan
 from autorepeater.strategy_data import PositionEvent, StrategyData
 
@@ -50,6 +52,67 @@ class Strategy(Protocol):
 
     def should_rebalance(self, event: PositionEvent, dst_account_id: str) -> bool:
         """Decide strictly bool from one event without data reads or logging."""
+
+
+@dataclass(frozen=True, slots=True)
+class _StrategyStepPair:
+    """Bind an original method to the companion steps owned by its class."""
+    owner: type
+    plain: Callable[..., object]
+    steps: Callable[..., Generator[Fact, None, object]]
+
+
+def _strategy_step_pair(strategy: Strategy, method_name: str,
+                        pair_name: str) -> _StrategyStepPair | None:
+    # Exact types keep custom metaclasses, string keys and markers on the public route.
+    # pylint: disable=unidiomatic-typecheck
+    cls = type(strategy)
+    if type(cls) is not type:
+        return None
+    bases = cls.__mro__
+    try:
+        entries = tuple(tuple(vars(base).items()) for base in bases)
+    except RuntimeError:
+        return None
+    if any(type(key) is not str for namespace in entries for key, _ in namespace):
+        return None
+    namespaces = tuple(dict(namespace) for namespace in entries)
+    access = next((ns['__getattribute__'] for ns in namespaces if '__getattribute__' in ns), None)
+    if access is not object.__getattribute__:
+        return None
+    plain = next((ns[method_name] for ns in namespaces if method_name in ns), None)
+    for base, namespace in zip(bases, namespaces):
+        if pair_name in namespace:
+            pair = namespace[pair_name]
+            if type(pair) is _StrategyStepPair and pair.owner is base and pair.plain is plain:
+                return pair
+            break
+    return None
+
+
+def iter_strategy_snapshot(strategy: Strategy, data: StrategyData) -> Generator[Fact, None, object]:
+    """Collect built-in facts while honoring the public method of any custom strategy."""
+    with preserve_step_stop():
+        pair = _strategy_step_pair(strategy, 'load_snapshot', '_snapshot_step_pair')
+        method = strategy.load_snapshot
+        # pylint: disable-next=unidiomatic-typecheck
+        if (pair is not None and type(method) is MethodType
+                and method.__self__ is strategy and method.__func__ is pair.plain):
+            return (yield from pair.steps(strategy, data))
+        return method(data)
+
+
+def iter_strategy_plan(strategy: Strategy, snapshot: object, context: StrategyContext
+                       ) -> Generator[Fact, None, StrategyPlan]:
+    """Collect built-in planning facts while honoring custom public methods."""
+    with preserve_step_stop():
+        pair = _strategy_step_pair(strategy, 'build_plan', '_plan_step_pair')
+        method = strategy.build_plan
+        # pylint: disable-next=unidiomatic-typecheck
+        if (pair is not None and type(method) is MethodType
+                and method.__self__ is strategy and method.__func__ is pair.plain):
+            return cast(StrategyPlan, (yield from pair.steps(strategy, snapshot, context)))
+        return method(snapshot, context)
 
 
 def validate_strategy(strategy: object) -> Strategy:

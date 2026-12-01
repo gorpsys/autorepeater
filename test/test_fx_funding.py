@@ -5,11 +5,12 @@ from decimal import Decimal as D
 from test.test_order_plan import destination, leaf, parent, rules
 
 import pytest
-from autorepeater import cash_pools, fx_funding, order_plan
+from autorepeater import cash_pools, fx_funding, order_plan, reporting
 from autorepeater.cash_facts import MoneyAmount, SecurityQuote, SecurityQuoteUnit
 from autorepeater.cash_pools import (
     CashPools, CashProceeds, cash_headroom, credit_cash_pools, initial_cash_pools,
 )
+from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.fx import FxSnapshot
 from autorepeater.fx_data import FxPair, FxQuote
 from autorepeater.fx_funding import FundingInputs
@@ -175,10 +176,10 @@ def test_native_input_allows_foreign_sale_even_without_fx_exchange(native, caplo
     quantities = {'X': D(1), 'Y': D(1)}
     snapshot = replace(destination(quantities, cash='0'), fx_snapshot=market())
     inputs = FundingInputs(native_prices={'X': MoneyAmount('cny', D(1))})
-    result = build_order_plan(
+    result = consume_steps(order_plan.build_order_plan_steps(
         leaf(target={'Y': D(1)}, sell=True), snapshot, {(): quantities},
         {'X': D(12), 'Y': D(1)}, {**rules('X', currency='cny'), **rules('Y')},
-        funding=inputs if native else None)
+        funding=inputs if native else None), reporting.emit_diagnostic)
     empty_buy = 'Defer purchases: no funded executable underweight lot'
     assert not result.buys
     if native:
@@ -575,8 +576,8 @@ def test_funding_readiness_blocks_all_projected_effects_but_retains_demand(chang
     def fail(*_args, **_kwargs):
         raise AssertionError('blocked snapshot must skip executable preview')
 
-    monkeypatch.setattr(order_plan, 'sale_intents', fail)
-    monkeypatch.setattr(order_plan, 'purchase_intents', fail)
+    monkeypatch.setattr(order_plan, 'sale_preview_steps', fail)
+    monkeypatch.setattr(order_plan, 'purchase_intent_steps', fail)
     result = build_order_plan(leaf(), snapshot, {(): {}}, {'X': D(1)}, rules('X'),
                               funding=FundingInputs())
     assert not result.sells and not result.buys
@@ -589,7 +590,9 @@ def test_unready_funding_still_validates_supplied_fx_rules(caplog):
     snapshot = replace(destination(), limits_ready=False, fx_snapshot=market())
     inputs = FundingInputs(fx_rules={'cny-rub': replace(rules('cny-rub')['cny-rub'], lot=True)})
     with pytest.raises(ValueError, match=r'trade rules\[cny-rub\]: invalid lot'):
-        build_order_plan(leaf(), snapshot, {(): {}}, {'X': D(1)}, rules('X'), funding=inputs)
+        consume_steps(order_plan.build_order_plan_steps(
+            leaf(), snapshot, {(): {}}, {'X': D(1)}, rules('X'), funding=inputs),
+            reporting.emit_diagnostic)
     assert caplog.messages == [
         'Defer execution: active orders or unavailable/blocked limits; '
         'stage=planning limits_ready=False active_orders=0 available_cash={rub: 100.0}']

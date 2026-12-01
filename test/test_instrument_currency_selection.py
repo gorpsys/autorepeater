@@ -11,10 +11,13 @@ import pytest
 from t_tech.invest import schemas as sdk
 from t_tech.invest.services import InstrumentsService, MarketDataService
 
+from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.index_config import IndexConfig, validate_index_config
 from autorepeater.index_strategy import IndexStrategy
 from autorepeater.logging_config import LOGGER_NAME
+from autorepeater.reporting import emit_diagnostic
 from autorepeater.strategies import create_strategy, prepare_strategy
+from autorepeater.strategy_contract import iter_strategy_snapshot
 from autorepeater.strategy_data import InstrumentInfo, InstrumentMatch, InstrumentType
 from autorepeater.strategy_data import PriceQuote, StrategyData
 from autorepeater.tinvest_strategy_data import TInvestStrategyData
@@ -123,8 +126,9 @@ def test_first_available_within_currency_group_preserves_sdk_order(
     candidates.insert(0, instrument('closed', preferred.lower(), False))
     wire(data, candidates)
     payload = dict(config_document(), preferred_currency=preferred)
+    strategy = IndexStrategy(validate_index_config(payload))
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        snapshot = IndexStrategy(validate_index_config(payload)).load_snapshot(data)
+        snapshot = consume_steps(iter_strategy_snapshot(strategy, data), emit_diagnostic)
     expected = str(group[0])
     assert snapshot['RU000A105104'].uid == expected
     assert snapshot['RU000A105104'].currency == currencies[group[0]]

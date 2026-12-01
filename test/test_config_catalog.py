@@ -21,6 +21,41 @@ def test_index_warning_delegates_to_current_common_reporter():
     warn.assert_called_once_with('invalid index document')
 
 
+@pytest.mark.parametrize('name,schema', [
+    ('account', account_config), ('index', index_config), ('composite', composite_config),
+])
+def test_catalog_warnings_require_a_consumer(name, schema):
+    """Selection preserves diagnostics and their order independently of reporting."""
+    good = object()
+    original = OSError('unreadable document')
+    selected_error = ValueError('bad.json (BAD): unreadable document')
+    foreign_error = ValueError('foreign.json (OTHER): invalid body')
+    candidates = [
+        Candidate(Path('good.json'), 'GOOD', good, None),
+        Candidate(Path('bad.json'), 'BAD', None, selected_error, original),
+        Candidate(Path('foreign.json'), 'OTHER', None, foreign_error),
+        Candidate(Path('duplicate.json'), 'OTHER', object(), None),
+    ]
+    select = getattr(schema, f'select_{name}_config')
+    warnings = create_autospec(reporting.print_config_warning, spec_set=True)
+    duplicate = 'duplicate strategy name: OTHER (foreign.json, duplicate.json)'
+    with patch.object(schema, f'_{name}_paths', autospec=True, spec_set=True, return_value=[]), \
+            patch.object(schema, 'discover_candidates', autospec=True, spec_set=True,
+                         return_value=candidates), \
+            patch.object(reporting, 'print_config_warning', autospec=True, spec_set=True,
+                         side_effect=AssertionError('selection wrote to reporting')):
+        assert select('GOOD') is good
+        assert select('GOOD', warn=warnings) is good
+        assert warnings.call_args_list == [
+            call(str(selected_error)), call(str(foreign_error)), call(duplicate)]
+        warnings.reset_mock()
+        with pytest.raises(ValueError) as caught:
+            select('BAD', warn=warnings)
+        assert caught.value is selected_error
+        assert caught.value.__cause__ is original
+        assert warnings.call_args_list == [call(str(foreign_error)), call(duplicate)]
+
+
 def test_discovery_reads_once_preserves_names_and_error_text():
     """Readable names survive invalid bodies; failed reads never infer a name."""
     paths = [Path('good.json'), Path('bad.json'), Path('broken.json')]
@@ -226,24 +261,24 @@ def test_public_selection_keeps_exact_warnings_and_fatal_errors(schema):
               else schema.select_composite_config)
     duplicate = 'duplicate strategy name: OTHER (bad.json, other.json)'
     with patch.object(schema, '_discover_candidates', return_value=candidates), \
-            patch.object(schema.reporting, warning) as warn:
-        assert select('GOOD') is good
+            patch.object(reporting, warning, autospec=True, spec_set=True) as warn:
+        assert select('GOOD', warn=warn) is good
         expected_warnings = [call(str(bad_error)), call(str(broken_error)), call(duplicate)]
         assert warn.call_args_list == expected_warnings
         warn.reset_mock()
         with pytest.raises(UnsupportedSourceError) as error:
-            select('MISSING')
+            select('MISSING', warn=warn)
         assert str(error.value) == (
             'unsupported src: MISSING; problematic files: bad.json, broken.json')
         assert warn.call_args_list == expected_warnings
         warn.reset_mock()
         with pytest.raises(ValueError) as error:
-            select('OTHER')
+            select('OTHER', warn=warn)
         assert str(error.value) == duplicate
         assert warn.call_args_list == [call(str(broken_error))]
         candidates.pop(2)
         with pytest.raises(ValueError) as error:
-            select('OTHER')
+            select('OTHER', warn=warn)
         assert error.value is bad_error
 
 
@@ -383,7 +418,7 @@ def test_index_strict_load_is_unchanged():
                       return_value=paths), \
             patch.object(index_config, 'load_index_config', autospec=True, spec_set=True,
                          return_value=config) as load, \
-            patch.object(index_config.reporting, 'print_index_config_warning',
+            patch.object(reporting, 'print_index_config_warning',
                          autospec=True, spec_set=True) as warn:
         with pytest.raises(ValueError) as error:
             index_config.load_index_configs()
@@ -407,7 +442,7 @@ def test_index_strict_catalog_load_rejects_unknown_fields(tmp_path, monkeypatch,
     record['description'] = 'unsupported metadata'
     (tmp_path / 'index.json').write_text(json.dumps(payload), encoding='utf-8')
     monkeypatch.setenv('INDEX_CONFIG_DIR', str(tmp_path))
-    with patch.object(index_config.reporting, 'print_index_config_warning',
+    with patch.object(reporting, 'print_index_config_warning',
                       autospec=True, spec_set=True) as warn:
         with pytest.raises(ValueError, match='unknown fields: description'):
             index_config.load_index_configs()

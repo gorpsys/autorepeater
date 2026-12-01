@@ -87,7 +87,7 @@ def test_trading_cli_configures_and_prepares_before_reading_token_and_opening_sd
         cli.main()
 
     assert calls.mock_calls == [
-        call.configure(), call.prepare('INDEX', 'IMOEX'),
+        call.configure(), call.prepare('INDEX', 'IMOEX', warn=cli.reporting.print_config_warning),
         ('environment.__getitem__', ('INVEST_TOKEN',), {}),
         call.sdk(token='test-token', target=runner_module.INVEST_GRPC_API, interceptors=[ANY]),
         ('sdk().__enter__', (), {}),
@@ -178,9 +178,9 @@ def test_compatible_overview_validates_strategy_before_reading_token(monkeypatch
     monkeypatch.delenv('INVEST_TOKEN', raising=False)
     order = Mock()
 
-    def prepare(algoritm, src):
+    def prepare(algoritm, src, *, warn=None):
         monkeypatch.setenv('INVEST_TOKEN', 'test-token')
-        return prepare_strategy(algoritm, src)
+        return prepare_strategy(algoritm, src, warn=warn)
 
     order.attach_mock(create_autospec(cli.configure_local_logging, spec_set=True), 'configure')
     order.attach_mock(create_autospec(cli.prepare_strategy, spec_set=True, side_effect=prepare),
@@ -195,7 +195,7 @@ def test_compatible_overview_validates_strategy_before_reading_token(monkeypatch
     cli.main()
 
     assert order.mock_calls == [
-        call.configure(), call.prepare('INDEX', 'IMOEX'),
+        call.configure(), call.prepare('INDEX', 'IMOEX', warn=cli.reporting.print_config_warning),
         call.browse(sdk.return_value.__enter__.return_value),
     ]
     assert sdk.call_args.kwargs['token'] == 'test-token'

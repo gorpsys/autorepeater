@@ -8,7 +8,7 @@ from unittest.mock import Mock, call, create_autospec, patch
 import pytest
 
 from autorepeater import strategies, strategy_contract
-from autorepeater import account_config, composite_config, index_config
+from autorepeater import account_config, composite_config, index_config, reporting
 from autorepeater.account_strategy import prepare_account_source
 from autorepeater.composite_strategy import CompositeStrategy, prepare_composite_source
 from autorepeater.index_strategy import prepare_index_source
@@ -60,7 +60,10 @@ def test_preparation_signatures_are_neutral_and_explicit():
     assert issubclass(strategy_contract.PreparationContext, strategy_contract.Protocol)
     assert list(inspect.signature(strategy_contract.PreparationContext.prepare).parameters) == [
         'self', 'algoritm', 'src']
-    assert list(inspect.signature(strategies.prepare_strategy).parameters) == ['algoritm', 'src']
+    parameters = inspect.signature(strategies.prepare_strategy).parameters
+    assert list(parameters) == ['algoritm', 'src', 'warn']
+    assert parameters['warn'].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters['warn'].default is None
     for prepare in (prepare_account_source, prepare_index_source, prepare_composite_source):
         assert list(inspect.signature(prepare).parameters) == ['src', 'context']
     assert strategies.ALGORITHMS['COMPOSITE'] == AlgorithmDefinition(
@@ -70,6 +73,26 @@ def test_preparation_signatures_are_neutral_and_explicit():
 def test_public_create_strategy_reexports_neutral_helper():
     """Public imports expose the same factory helper used by nested strategies."""
     assert strategies.create_strategy is strategy_contract.create_strategy
+
+
+def test_default_catalog_warning_policy_preserves_custom_preparer_output(monkeypatch, caplog):
+    """Custom preparation still owns its own output when no catalog consumer is supplied."""
+    def prepare(src, _context):
+        reporting.print_config_warning('custom preparation')
+        return src
+
+    preparer = create_autospec(prepare, spec_set=True, side_effect=prepare)
+    factory = create_autospec(Strategy, spec_set=True)
+    definition = AlgorithmDefinition(preparer, factory)
+    monkeypatch.setitem(strategies.ALGORITHMS, 'CUSTOM_WARNING', definition)
+
+    prepared = strategies.prepare_strategy('CUSTOM_WARNING', 'source')
+
+    assert prepared.prepared_source == 'source'
+    context = preparer.call_args.args[1]
+    preparer.assert_called_once_with('source', context)
+    assert caplog.messages == ['custom preparation']
+    factory.assert_not_called()
 
 
 def test_nested_sibling_reuse_retains_every_factory(tree, monkeypatch):
@@ -329,3 +352,33 @@ def test_real_bad_composite_descendant_aborts_entire_tree_before_factories(
         factory.assert_not_called()
     client.assert_not_called()
     assert not caplog.records
+
+
+def test_nested_preparation_reports_foreign_warnings_before_selected_error(
+        bad_composite_tree, config_error_capture, caplog):
+    """One launch callback reaches the nested index and preserves its selected cause."""
+    tree = bad_composite_tree
+    foreign = tree.bad.with_name('foreign.json')
+    other = tree.bad.with_name('other.json')
+    foreign.write_text(json.dumps({**tree.payload, 'name': 'OTHER'}), encoding='utf-8')
+    other.write_text(json.dumps({**tree.payload, 'name': 'OTHER', 'reserve': '0.01'}),
+                     encoding='utf-8')
+    capture = config_error_capture(index_config.validate_index_config)
+    warnings = []
+
+    def validate(document):
+        if document['name'] == 'BAD':
+            return capture.side_effect(document)
+        return capture.validate(document)
+
+    with patch.object(index_config, 'validate_index_config', autospec=True, spec_set=True,
+                      side_effect=validate):
+        with pytest.raises(ValueError) as caught:
+            strategies.prepare_strategy('COMPOSITE', 'ROOT', warn=warnings.append)
+    capture.assert_chain(caught, tree.bad, name='BAD')
+    assert len(warnings) == 2
+    assert warnings[0].startswith(f'{foreign} (OTHER):')
+    assert warnings[1] == f'duplicate strategy name: OTHER ({foreign}, {other})'
+    assert not caplog.records
+    for factory in tree.factories.values():
+        factory.assert_not_called()

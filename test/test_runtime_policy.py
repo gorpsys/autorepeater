@@ -403,8 +403,10 @@ def test_entrypoints_use_same_real_engine(runtime, monkeypatch, entrypoint, empt
             original(snapshot, context), target=TargetPortfolio({}, {}))
     prepared = PreparedStrategy(lambda _: strategy, None, 'offline')
     monkeypatch.setenv('INVEST_TOKEN', 'offline')
-    monkeypatch.setattr(cli, 'prepare_strategy', lambda *_: prepared)
-    monkeypatch.setattr(serverless, 'prepare_strategy', lambda *_: prepared)
+    monkeypatch.setattr(cli, 'prepare_strategy', create_autospec(
+        cli.prepare_strategy, spec_set=True, return_value=prepared))
+    monkeypatch.setattr(serverless, 'prepare_strategy', create_autospec(
+        serverless.prepare_strategy, spec_set=True, return_value=prepared))
     monkeypatch.setattr(serverless, 'configure_yc_logging', Mock())
     monkeypatch.setattr(cli, 'configure_local_logging',
                         create_autospec(cli.configure_local_logging, spec_set=True))

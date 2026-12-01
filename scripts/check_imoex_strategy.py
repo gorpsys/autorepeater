@@ -7,18 +7,21 @@ from decimal import Decimal, InvalidOperation
 import logging
 import os
 from pathlib import Path
+from typing import cast
 
 from t_tech.invest import Client
 from t_tech.invest.constants import INVEST_GRPC_API, INVEST_GRPC_API_SANDBOX
 
 from autorepeater import reporting
 from autorepeater.constants import IMPORTANT
+from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
 from autorepeater.index_config import IndexConfig, select_index_config
 from autorepeater.index_strategy import (
     IndexCalculation, IndexQuote, IndexStrategy, calculate_index_target,
 )
 from autorepeater.strategy_budget import available_budget
+from autorepeater.strategy_contract import iter_strategy_snapshot
 from autorepeater.tinvest_strategy_data import TInvestStrategyData
 
 
@@ -117,7 +120,7 @@ def main(argv: Sequence[str] | None = None, *,
     if not token:
         parser.error('READ_ONLY_INVEST_TOKEN is required')
     try:
-        config = select_index_config(args.src)
+        config = select_index_config(args.src, warn=reporting.print_index_config_warning)
     except ValueError as error:
         parser.error(f'--src must name a configured index strategy: {error}')
     strategy = IndexStrategy(config)
@@ -127,7 +130,8 @@ def main(argv: Sequence[str] | None = None, *,
             interceptors=[UnaryDeadlineInterceptor()]) as client:
         data = TInvestStrategyData(client)
         data.begin_snapshot()
-        snapshot = strategy.load_snapshot(data)
+        snapshot = cast(dict[str, IndexQuote], consume_steps(
+            iter_strategy_snapshot(strategy, data), reporting.emit_diagnostic))
     received = clock()
     reserve = config.reserve
     scenarios = [

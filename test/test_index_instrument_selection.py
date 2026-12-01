@@ -1,5 +1,5 @@
 """Index constituents are selected by API availability, not a board whitelist."""
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import logging
 from test.test_autorepeater import client_tinvest
@@ -10,6 +10,8 @@ import pytest
 from t_tech import invest
 
 from autorepeater import strategies
+from autorepeater.account_config import AccountConfig
+from autorepeater.account_strategy import AccountStrategy, PreparedAccountSource
 from autorepeater.execution import OrderExecutor
 from autorepeater.execution_data import AccountReadiness, ExecutionData
 from autorepeater.index_strategy import IndexStrategy
@@ -53,11 +55,126 @@ def test_any_board_is_eligible_when_api_tradable(board, caplog):
     assert snapshot['GOLD'].uid == 'chosen'
     assert data.get_instrument.call_args_list == [call('old'), call('chosen')]
     data.get_last_prices.assert_called_once_with(['chosen'])
-    assert any('Skipping index candidate: GOLD uid=old' in message
-               and 'api_trade_available=False' in message for message in caplog.messages)
-    assert any(f'Selected index instrument: GOLD uid=chosen class_code={board}' in message
-               for message in caplog.messages)
-    assert all(record.levelno == logging.INFO for record in caplog.records)
+    assert not caplog.records
+
+
+def snapshot_engine(strategy, data):
+    """Run real snapshot orchestration with a ready destination and no broker effects."""
+    execution = create_autospec(ExecutionData, instance=True, spec_set=True)
+    execution.get_readiness.return_value = AccountReadiness(False, False, False, 0)
+    execution.get_destination.return_value = destination()
+    executor = create_autospec(OrderExecutor, instance=True, spec_set=True)
+    return AutoRepeater(strategy, data, execution, executor)
+
+
+def test_account_header_precedes_failed_portfolio_read(caplog):
+    """The direct snapshot is silent and the engine reports before reading."""
+    config = AccountConfig('source', 'src-id', Decimal('0'), Decimal('0'))
+    strategy = AccountStrategy(PreparedAccountSource('src-id', config))
+    data = create_autospec(StrategyData, instance=True, spec_set=True)
+    engine = snapshot_engine(strategy, data)
+    failure = DataAccessError('portfolio unavailable')
+    messages_at_read = []
+
+    def fail(account_id):
+        assert account_id == 'src-id'
+        messages_at_read.append(list(caplog.messages))
+        raise failure
+
+    data.get_portfolio.side_effect = fail
+    with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+        with pytest.raises(DataAccessError) as direct:
+            strategy.load_snapshot(data)
+        with pytest.raises(DataAccessError) as orchestration:
+            engine.sync_accounts('dst')
+    assert direct.value is orchestration.value is failure
+    assert 'src account' not in messages_at_read[0]
+    assert messages_at_read[1][-1] == 'src account'
+    assert data.method_calls == [call.get_portfolio('src-id'), call.begin_snapshot(),
+                                 call.get_portfolio('src-id')]
+
+
+@dataclass(frozen=True)
+class SelectionScenario:
+    """Input rows and expected result for one index currency preference."""
+
+    preferred: str
+    rows: tuple[str, ...]
+    chosen: str | None
+    group: tuple[str, ...] = ()
+
+
+def expected_index_diagnostics(candidates, scenario):
+    """Build the expected output in chronological order from the test case."""
+    expected = [
+        f'Skipping index candidate: GOLD uid={item.uid} class_code={item.class_code} '
+        'api_trade_available=False'
+        for item in candidates if not item.api_trade_available]
+    chosen = scenario.chosen
+    if scenario.group:
+        pairs = ', '.join(f'{uid}/{uid.upper()}' for uid in scenario.group)
+        expected.append('Multiple API-tradable index instruments: GOLD; '
+                        f'selected first uid={chosen} class_code={chosen.upper()}; '
+                        f'candidates: {pairs}')
+    if chosen:
+        expected.append(f'Selected index instrument: GOLD uid={chosen} '
+                        f'class_code={chosen.upper()} api_trade_available=True')
+    return expected
+
+
+def index_selection_messages(caplog):
+    """Isolate selection messages from the engine's rejection message."""
+    return [message for message in caplog.messages
+            if message.startswith(('Skipping index', 'Multiple API-tradable index',
+                                   'Selected index'))]
+
+
+@pytest.mark.parametrize('scenario', [
+    SelectionScenario('rub', ('retired', 'foreign', 'first', 'second'), 'first',
+                      ('first', 'second')),
+    SelectionScenario('rub', ('retired', 'foreign', 'first'), 'first'),
+    SelectionScenario('usd', ('retired', 'foreign', 'first', 'second'), 'foreign',
+                      ('foreign', 'first', 'second')),
+    SelectionScenario('rub', ('retired', 'second'), None),
+])
+@pytest.mark.parametrize('late_error', ['read', 'invalid_price'])
+def test_index_selection_reports_in_sdk_order_before_late_failure(scenario, late_error, caplog):
+    """Availability and currency determine the visible choice before price handling."""
+    chosen = scenario.chosen
+    candidates = [
+        replace(instrument(uid, uid.upper(), uid != 'retired' and
+                           (uid != 'second' or chosen is not None)),
+                currency='CNY' if uid == 'foreign' else 'RUB')
+        for uid in scenario.rows]
+    strategy, data = selection_case(candidates)
+    strategy = IndexStrategy(replace(strategy.config, preferred_currency=scenario.preferred))
+    engine = snapshot_engine(strategy, data)
+    caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+    expected = expected_index_diagnostics(candidates, scenario)
+
+    failure = DataAccessError('prices unavailable')
+
+    def prices(uids):
+        assert index_selection_messages(caplog) == expected
+        if late_error == 'read':
+            raise failure
+        return [PriceQuote(uid, Decimal('0'), None) for uid in uids]
+
+    data.get_last_prices.side_effect = prices
+    error_type = DataAccessError if chosen and late_error == 'read' else ValueError
+    with pytest.raises(error_type) as error:
+        engine.sync_accounts('dst')
+    if error_type is DataAccessError:
+        assert error.value is failure
+    else:
+        assert str(error.value).startswith(
+            'invalid index price: GOLD' if chosen else 'no index instrument: GOLD')
+    assert index_selection_messages(caplog) == expected
+    reads = [call.begin_snapshot(), call.find_instruments('GOLD')]
+    reads.extend(call.get_instrument(uid) for uid in scenario.rows)
+    if chosen:
+        reads.append(call.get_last_prices([chosen]))
+    assert data.method_calls == reads
 
 
 def test_unavailable_retired_candidate_does_not_require_valid_lot():
@@ -65,6 +182,47 @@ def test_unavailable_retired_candidate_does_not_require_valid_lot():
     strategy, data = selection_case([
         replace(instrument('old', 'RETIRED', False), lot=0), instrument('new', 'CURRENT', True)])
     assert strategy.load_snapshot(data)['GOLD'].uid == 'new'
+
+
+@pytest.mark.parametrize('customization', ['override', 'metaclass'])
+@pytest.mark.parametrize('failed_read', [False, True])
+def test_engine_uses_plain_route_for_custom_index(customization, failed_read, caplog):
+    """A custom public method or metaclass keeps its result and error on the working path."""
+    ordinary, data = selection_case([instrument('selected', 'TQTF', True)])
+    calls = []
+
+    class Override(IndexStrategy):
+        """A user method with its own output around the built-in snapshot."""
+
+        def load_snapshot(self, data):
+            calls.append(data)
+            logging.getLogger(LOGGER_NAME).info('custom source load')
+            return super().load_snapshot(data)
+
+    class CustomMeta(type):
+        """A strategy using a metaclass supplied by the caller."""
+
+    strategy_type = (Override if customization == 'override' else
+                     CustomMeta('CustomIndex', (IndexStrategy,), {}))
+    engine = snapshot_engine(strategy_type(ordinary.config), data)
+    failure = DataAccessError('prices unavailable') if failed_read else RuntimeError('after load')
+    if failed_read:
+        data.get_last_prices.side_effect = failure
+    else:
+        engine.execution_data.get_trade_rules.side_effect = failure
+    with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+        with pytest.raises(type(failure)) as error:
+            engine.sync_accounts('dst')
+    assert error.value is failure
+    assert calls == ([data] if customization == 'override' else [])
+    assert caplog.messages == (['custom source load'] if customization == 'override' else [])
+    assert data.method_calls == [
+        call.begin_snapshot(), call.find_instruments('GOLD'), call.get_instrument('selected'),
+        call.get_last_prices(['selected'])]
+    if failed_read:
+        engine.execution_data.get_trade_rules.assert_not_called()
+    else:
+        engine.execution_data.get_trade_rules.assert_called_once_with('dst', ['selected'])
 
 
 @pytest.mark.parametrize('available', [[], [False], [False, False]])
@@ -83,8 +241,9 @@ def test_no_unique_available_candidate_fails_before_quotes(available):
 
 def test_multiple_available_candidates_choose_first_in_search_order_with_warning(caplog):
     """Resolve the first RUB board with one warning before any execution effects."""
-    rows = [instrument('closed', 'TQTF', False), instrument('z-first', 'NEW', True),
-            instrument('a-second', 'TQBR', True)]
+    rows = [replace(item, name='private instrument name') for item in (
+        instrument('closed', 'TQTF', False), instrument('z-first', 'NEW', True),
+        instrument('a-second', 'TQBR', True))]
     strategy, data = selection_case(rows)
     execution = create_autospec(ExecutionData, instance=True, spec_set=True)
     execution.get_readiness.return_value = AccountReadiness(False, False, False, 0)
@@ -109,6 +268,7 @@ def test_multiple_available_candidates_choose_first_in_search_order_with_warning
     assert warnings[0].message == (
         'Multiple API-tradable index instruments: GOLD; '
         'selected first uid=z-first class_code=NEW; candidates: z-first/NEW, a-second/TQBR')
+    assert 'private instrument name' not in caplog.text
 
 
 @pytest.mark.parametrize('available', [None, 'true', 'false', 1, 0, object()])

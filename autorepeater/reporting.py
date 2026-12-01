@@ -1,7 +1,7 @@
 """User-facing portfolio, order, and event output."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal, localcontext
 import json
@@ -9,20 +9,23 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 
 from autorepeater.cash_facts import MoneyAmount, order_cash_bound
 from autorepeater.constants import IMPORTANT
+from autorepeater.diagnostic_facts import (
+    AccountSourceHeader, AccountSourcePosition, AccountSourceTotal, AmbiguousOwnership,
+    Fact, IndexAmbiguity, IndexCandidate, PurchaseDeferred, SaleDeferred, SnapshotDeferred,
+)
 from autorepeater.logging_config import logger
 from autorepeater.market_diagnostics import safe_symbol
 from autorepeater.money import format_decimal
 from autorepeater.display_data import DisplayAccount
 from autorepeater.portfolio import TargetPortfolio
 from autorepeater.strategy_data import (
-    InstrumentInfo, InstrumentMatch, InstrumentType, PortfolioEntry, PortfolioSnapshot,
+    InstrumentMatch, InstrumentType, PortfolioEntry, PortfolioSnapshot,
     PositionEvent,
 )
 from autorepeater.strategy_plan import exact_product, exact_sum, nodes
 
 if TYPE_CHECKING:
     from autorepeater.execution import ExecutionReceipt
-    from autorepeater.execution_data import ExecutionSnapshot
     from autorepeater.fx import FxSnapshot
     from autorepeater.order_plan import OrderPlan
 
@@ -41,29 +44,50 @@ def print_index_config_warning(message: str) -> None:
     print_config_warning(message)
 
 
-def print_unavailable_index_candidate(instrument: InstrumentInfo) -> None:
-    """Explain exclusion using full metadata, without additional API reads."""
-    logger.info('Skipping index candidate: %s uid=%s class_code=%s api_trade_available=False',
-                instrument.ticker, instrument.uid, instrument.class_code)
+def _print_index_candidate(fact: IndexCandidate) -> None:
+    message = ('Selected index instrument: %s uid=%s class_code=%s api_trade_available=True'
+               if fact.selected else
+               'Skipping index candidate: %s uid=%s class_code=%s api_trade_available=False')
+    logger.info(message, fact.ticker, fact.uid, fact.class_code)
 
 
-def print_index_instrument_selected(instrument: InstrumentInfo) -> None:
-    """Make the dynamically chosen board and UID visible on every snapshot."""
-    logger.info('Selected index instrument: %s uid=%s class_code=%s api_trade_available=True',
-                instrument.ticker, instrument.uid, instrument.class_code)
-
-
-def print_index_selection_warning(ticker: str, chosen: InstrumentInfo,
-                                  available: Sequence[InstrumentInfo]) -> None:
+def _print_index_selection_warning(fact: IndexAmbiguity) -> None:
     """Explain first-in-group choice with at most twenty safe UID/board identifiers."""
-    details = ', '.join(f'{safe_symbol(item.uid)}/{safe_symbol(item.class_code, limit=16)}'
-                        for item in available[:20])
-    if len(available) > 20:
-        details += f'; omitted_count={len(available) - 20}'
+    details = ', '.join(f'{safe_symbol(uid)}/{safe_symbol(board, limit=16)}'
+                        for uid, board in fact.candidates[:20])
+    if len(fact.candidates) > 20:
+        details += f'; omitted_count={len(fact.candidates) - 20}'
+    uid, board = fact.chosen
     logger.warning('Multiple API-tradable index instruments: %s; '
                    'selected first uid=%s class_code=%s; candidates: %s',
-                   safe_symbol(ticker, limit=32), safe_symbol(chosen.uid),
-                   safe_symbol(chosen.class_code, limit=16), details)
+                   safe_symbol(fact.ticker, limit=32), safe_symbol(uid),
+                   safe_symbol(board, limit=16), details)
+
+
+def emit_diagnostic(fact: Fact) -> None:
+    """Render a known diagnostic fact with its existing format and level."""
+    fact_type = type(fact)
+    if fact_type is AccountSourceHeader:
+        print_account_header('src')
+    elif fact_type is AccountSourcePosition:
+        print_strategy_position(fact.position)
+    elif fact_type is AccountSourceTotal:
+        print_total(fact.total)
+    elif fact_type is IndexCandidate:
+        _print_index_candidate(fact)
+    elif fact_type is IndexAmbiguity:
+        _print_index_selection_warning(fact)
+    elif fact_type is AmbiguousOwnership:
+        logger.warning('Ambiguous ownership UID %s: (path, coefficient, quantity) %s',
+                       fact.uid, fact.shares)
+    elif fact_type is SnapshotDeferred:
+        print_order_snapshot_deferred(fact)
+    elif fact_type is SaleDeferred:
+        print_sale_deferral(fact.uid, fact.reason)
+    elif fact_type is PurchaseDeferred:
+        print_purchase_deferral()
+    else:
+        raise TypeError('unknown diagnostic fact')
 
 
 def display_instrument_label(name: str, ticker: str) -> str:
@@ -244,9 +268,13 @@ def print_index_calibration(payload: str) -> None:
     logger.log(IMPORTANT, '%s', payload)
 
 
-def _decimal_map(values: Mapping[KeyT, Decimal]) -> str:
+def _decimal_pairs(values: Iterable[tuple[object, Decimal]]) -> str:
     return '{' + ', '.join(f'{key}: {format_decimal(value)}'
-                           for key, value in values.items()) + '}'
+                           for key, value in values) + '}'
+
+
+def _decimal_map(values: Mapping[KeyT, Decimal]) -> str:
+    return _decimal_pairs(values.items())
 
 
 def print_order_money(receipt: ExecutionReceipt) -> None:
@@ -266,12 +294,12 @@ def print_order_money(receipt: ExecutionReceipt) -> None:
                 receipt.amounts.executed_commission.currency, _decimal_map(receipt.cash))
 
 
-def print_order_snapshot_deferred(snapshot: ExecutionSnapshot, stage: str) -> None:
+def print_order_snapshot_deferred(fact: SnapshotDeferred) -> None:
     """Show the blocked stage without re-evaluating its readiness decision."""
     logger.info('Defer execution: active orders or unavailable/blocked limits; '
                 'stage=%s limits_ready=%s active_orders=%d available_cash=%s',
-                stage, snapshot.limits_ready, len(snapshot.active_orders),
-                _decimal_map(snapshot.available_cash))
+                fact.stage, fact.limits_ready, fact.active_orders,
+                _decimal_pairs(fact.available_cash))
 
 
 def print_sale_deferral(uid: str, reason: Literal['unavailable', 'residual']) -> None:
