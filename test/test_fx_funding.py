@@ -8,7 +8,7 @@ import pytest
 from autorepeater import cash_pools, fx_funding, order_plan
 from autorepeater.cash_facts import MoneyAmount, SecurityQuote, SecurityQuoteUnit
 from autorepeater.cash_pools import (
-    CashPools, CashProceeds, cash_headroom, credit_cash_pools, initial_cash_pools,
+    CashPools, CashProceeds, cash_headroom, initial_cash_pools, reconcile_sale_cash,
 )
 from autorepeater.fx import FxSnapshot
 from autorepeater.fx_data import FxPair, FxQuote
@@ -16,14 +16,13 @@ from autorepeater.fx_funding import FundingInputs
 from autorepeater.order_plan import build_order_plan
 from autorepeater.strategy_plan import exact_product, exact_sum
 
-
 NOW = datetime(2026, 10, 15, tzinfo=timezone.utc)
 
 
-def market(lot=1):
-    """Twelve RUB per CNY, ninety RUB per USD; explicit market units."""
+def market(lot=1, *, cny_rate='12', usd_rate='90'):
+    """Explicit currency quotes in RUB per unit."""
     quotes = {}
-    for currency, price in [('cny', '12'), ('usd', '90')]:
+    for currency, price in [('cny', cny_rate), ('usd', usd_rate)]:
         pair = FxPair(currency + '-rub', currency, 'rub', D(1), lot, True, True, True)
         quotes[currency] = FxQuote(pair, D(price), D(price), NOW, NOW)
     return FxSnapshot(quotes, NOW)
@@ -80,13 +79,20 @@ def test_foreign_reserve_keeps_half_in_rub_without_increasing_total():
     assert result.projected_cash.amount((), 'rub') >= 50
 
 
-def test_native_headroom_includes_reserve_outside_security_spending_limit():
-    """The shared RUB spending cap does not replace native money ownership."""
+@pytest.mark.parametrize('pieces,spending,headroom', [
+    ('0', '900', '1000'),
+    ('1', '180', '280'),
+    ('1.25', '0', '100'),
+    ('1.5', '0', '0'),
+])
+def test_native_headroom_includes_reserve_outside_security_spending_limit(
+        pieces, spending, headroom):
+    """Root reserve stays in the money allowance when the security gap closes."""
     tree = leaf(target={'C': D(1)}, budget='1000', floor='100')
-    ownership = {(): {'C': D(1)}}
+    ownership = {(): {'C': D(pieces)}}
     marks = {'C': D(720)}
-    assert cash_pools.spending_limits(tree, ownership, marks) == {(): D(180)}
-    assert cash_headroom(tree, ownership, marks) == {(): D(280)}
+    assert cash_pools.spending_limits(tree, ownership, marks) == {(): D(spending)}
+    assert cash_headroom(tree, ownership, marks) == {(): D(headroom)}
 
 
 def test_shared_fx_leaves_each_owner_room_for_observed_commission():
@@ -510,6 +516,60 @@ def test_pools_snapshot_and_funding_inputs_copy_and_freeze_native_money():
         CashPools({(): {'cny': D(-1)}})
 
 
+@pytest.mark.parametrize('cash,amount,currencies', [
+    (None, None, ()), ({}, None, ()), ({'RUB': D(0)}, None, ('rub',)),
+    ({'USD': D(2), 'CnY': D(0), 'rub': D(1)}, D(0), ('usd', 'cny', 'rub')),
+])
+def test_cash_proceeds_normalizes_facts_without_mutating_input(cash, amount, currencies):
+    """Settlement amounts and other observed currencies remain independent."""
+    pieces = {(1,): D(1), (0,): D(2)}
+    before = None if cash is None else cash.copy()
+    credit = CashProceeds(pieces, cash, 'CNY')
+
+    assert credit.currency == 'cny'
+    assert credit.amount() == amount
+    assert credit.amount('RUB') == (None if cash is None else cash.get('RUB', cash.get('rub')))
+    assert tuple(credit.cash or {}) == currencies
+    assert cash == before
+    assert list(credit.pieces.items()) == list(pieces.items())
+    pieces.clear()
+    if cash is not None:
+        cash.clear()
+    assert tuple(credit.pieces) == ((1,), (0,))
+    assert tuple(credit.cash or {}) == currencies
+
+
+def test_native_proceeds_keep_origin_shares_when_one_scope_has_no_capacity(caplog, monkeypatch):
+    """A two-part share capped at RUB10 cannot move its remainder to another scope."""
+    def block_io(*_args, **_kwargs):
+        raise AssertionError('sale credit performed I/O')
+
+    inner = replace(parent((leaf((0, 0), budget='10'),), redistribute=True), path=(0,))
+    tree = parent((inner, leaf((1,), budget='100')))
+    initial = CashPools({(0, 0): {}, (1,): {}})
+    available = {'cny': D(9), 'rub': D(9)}
+    limits = {(0, 0): D(10), (1,): D(100)}
+    credit = CashProceeds({(1,): D(1), (0, 0): D(2)}, {'CNY': D(9), 'RUB': D(9)}, 'cny')
+    fx = market(cny_rate='10')
+    with caplog.at_level('DEBUG'), monkeypatch.context() as guard:
+        guard.setattr('builtins.open', block_io)
+        guard.setattr('socket.socket', block_io)
+        guard.setattr('time.sleep', block_io)
+        outcome = reconcile_sale_cash(tree, initial, available, limits, fx, [credit])
+
+    result = outcome.pools
+    assert result.amount((0, 0), 'cny') == D(1)
+    assert result.amount((0, 0), 'rub') == 0
+    assert result.balances[(1,)] == {'cny': D(3), 'rub': D(3)}
+    assert outcome.unassigned == {'cny': D(5), 'rub': D(6)}
+    assert available == {'cny': D(9), 'rub': D(9)}
+    assert initial.balances == {(0, 0): {}, (1,): {}}
+    assert limits == {(0, 0): D(10), (1,): D(100)}
+    assert list(credit.pieces.items()) == [((1,), D(1)), ((0, 0), D(2))]
+    assert list(credit.cash.items()) == [('cny', D(9)), ('rub', D(9))]
+    assert not caplog.messages
+
+
 @pytest.mark.parametrize('shared,known,expected', [
     (False, False, '0'), (False, True, '0'), (True, False, '5'), (True, True, '5')])
 def test_proceeds_keep_shared_and_scoped_permissions(shared, known, expected):
@@ -517,12 +577,42 @@ def test_proceeds_keep_shared_and_scoped_permissions(shared, known, expected):
     tree = parent((leaf((0,), {'C': D(1)}, budget='120'),
                    leaf((1,), {'C': D(1)}, budget='120')), redistribute=shared)
     initial = CashPools({(0,): {}, (1,): {}})
-    credit = CashProceeds({(0,): D(1)}, {'cny': D(10)} if known else None)
-    result = credit_cash_pools(tree, initial, {'cny': D(10)}, {(0,): D(120), (1,): D(120)},
-                               market(), [credit])
+    credit = CashProceeds({(0,): D(1)}, {'cny': D(10)} if known else None, 'cny')
+    result = reconcile_sale_cash(tree, initial, {'cny': D(10)}, {(0,): D(120), (1,): D(120)},
+                                 market(), [credit]).pools
     assert result.amount((1,), 'cny') == D(expected)
     assert credit.cash == ({'cny': D(10)} if known else None)
     assert result.total('cny') <= D(10)
+
+
+def test_native_unknown_shared_sale_cannot_unlock_a_scoped_credit_remainder():
+    """Unfunded remainder of a restricted sale cannot finance another leaf."""
+    tree = parent((leaf((0,), budget='400'), leaf((1,), budget='600')),
+                  unassigned={'common': D(1)})
+    initial = CashPools({(0,): {}, (1,): {}})
+    proceeds = [CashProceeds({(0,): D(1)}, {'cny': D(60)}, 'cny'),
+                CashProceeds({(): D(1)}, None, 'cny')]
+    result = reconcile_sale_cash(tree, initial, {'cny': D(60)}, {(0,): D(400), (1,): D(600)},
+                                 market(cny_rate='10'), proceeds).pools
+
+    assert result.balances == {(0,): {'cny': D(40)}, (1,): {}}
+    assert result.total('cny') == D(40)
+
+
+@pytest.mark.parametrize('order,assigned,protected', [
+    (('rub', 'cny', 'usd'), {'cny': D(8), 'usd': D(1)}, {'usd': D(3), 'rub': D(20)}),
+    (('usd', 'cny', 'rub'), {'cny': D(2), 'usd': D(4)}, {'cny': D(6), 'rub': D(20)}),
+])
+def test_initial_native_cash_respects_currency_order(order, assigned, protected):
+    """With no preferences, currencies draw on the same owner headroom in order."""
+    available = {'cny': D(8), 'usd': D(4), 'rub': D(20)}
+    fx = market(cny_rate='10', usd_rate='20')
+    result = initial_cash_pools({key: available[key] for key in order}, {(): D(100)}, fx)
+
+    assert {code: amount for code, amount in result.balances[()].items() if amount} == assigned
+    assert {code: amount for code, amount in result.protected.items() if amount} == protected
+    assert {code: result.total(code) for code in available} == available
+    assert result.unassigned_cash(available) == dict.fromkeys(available, D(0))
 
 
 def test_reverse_fx_lot_rounding_after_combining_exact_owner_needs():
@@ -622,16 +712,18 @@ def test_protected_and_unassigned_cash_is_not_a_leaf_commission_pool():
     """Actual balances conserve all native currencies while excess capital is protected."""
     tree = replace(parent((leaf((0,), {'C': D(1)}, budget='1000', floor='100'),)),
                    budget=D(2000), cash_floor=D(1100))
-    cash = initial_cash_pools(tree, {(0,): {}}, {'C': D(720)},
-                              {'rub': D(1880), 'cny': D(10)}, market())
-    assert cash_headroom(tree, {(0,): {}}, {'C': D(720)}) == {(0,): D(1000)}
+    headroom = cash_headroom(tree, {(0,): {}}, {'C': D(720)})
+    cash = initial_cash_pools({'rub': D(1880), 'cny': D(10)}, headroom, market())
+    assert headroom == {(0,): D(1000)}
     assert cash.total('cny') == D(10) and cash.total('rub') == D(1880)
     assert cash.protected['rub'] == D(1000)
 
 
 @pytest.mark.parametrize('cash,match', [
     (CashPools({(1,): {'rub': D(1)}}), 'leaf'),
-    (CashPools({(): {'rub': D(1001)}}), 'actual')])
+    (CashPools({(): {'rub': D(1001)}}), 'actual'),
+    (CashPools({(): {'rub': D(999)}}, {'rub': D(2)}), 'actual'),
+])
 def test_invalid_money_ownership_never_enters_funding(cash, match):
     """Neither fabricated balances nor arbitrary paths authorize trading."""
     with pytest.raises(ValueError, match=match):
@@ -642,15 +734,21 @@ def test_incomplete_or_malformed_proceeds_never_become_exact_cash():
     """Fresh money does not identify an isolated seller; malformed attribution fails."""
     tree = leaf()
     with pytest.raises(ValueError, match='ownership'):
-        CashProceeds({}, None)
+        CashProceeds({}, None, 'rub')
     with pytest.raises(ValueError, match='owner'):
-        credit_cash_pools(tree, CashPools({(): {}}), {'rub': D(10)}, {(): D(100)},
-                          market(), [CashProceeds({(1,): D(1)}, {'rub': D(10)})])
-    with pytest.raises(ValueError, match='debit'):
-        credit_cash_pools(tree, CashPools({(): {'rub': D(11)}}), {'rub': D(10)},
-                          {(): D(100)}, market(), [])
+        reconcile_sale_cash(tree, CashPools({(): {}}), {'rub': D(10)}, {(): D(100)},
+                            market(), [CashProceeds({(1,): D(1)}, {'rub': D(10)}, 'rub')])
     with pytest.raises(ValueError, match='duplicate'):
         CashPools({(): {'rub': D(1), 'RUB': D(1)}})
+
+
+def test_native_owner_assignments_shrink_to_fresh_cash():
+    """An owner shortage can be reconciled after SELL while protected cash still fits."""
+    initial = CashPools({(): {'rub': D(11)}}, {'rub': D(2)})
+    result = reconcile_sale_cash(leaf(), initial, {'rub': D(10)}, {(): D(100)}, market(), [])
+    assert result.accepted
+    assert result.pools == CashPools({(): {'rub': D(8)}}, {'rub': D(2)})
+    assert result.unassigned == {'rub': D(0)}
 
 
 def test_same_uid_funded_sibling_not_hidden_by_unfunded_earlier_path():
@@ -789,17 +887,18 @@ def test_nested_buy_only_barrier_keeps_sale_currency_inside_its_owner(known):
                      children=(nested_leaf,))
     tree = parent((nested, leaf((1,), {'C': D(1)}, budget='120')), redistribute=True)
     initial = CashPools({(0, 0): {}, (1,): {}})
-    proceeds = CashProceeds({(0, 0): D(1)}, {'cny': D(10)} if known else None)
-    result = credit_cash_pools(tree, initial, {'cny': D(10)},
-                               {(0, 0): D(120), (1,): D(120)}, market(), [proceeds])
+    proceeds = CashProceeds({(0, 0): D(1)}, {'cny': D(10)} if known else None, 'cny')
+    result = reconcile_sale_cash(tree, initial, {'cny': D(10)},
+                                 {(0, 0): D(120), (1,): D(120)}, market(), [proceeds]).pools
     assert result.amount((1,), 'cny') == 0
     assert result.amount((0, 0), 'cny') == (D(10) if known else D(0))
 
 
 def test_exact_proceeds_do_not_expand_a_zero_remaining_owner_budget():
     """Confirmed money still cannot cross the owner's spending ceiling."""
-    result = credit_cash_pools(leaf(), CashPools({(): {}}), {'rub': D(10)},
-                               {(): D(0)}, market(), [CashProceeds({(): D(1)}, {'rub': D(10)})])
+    result = reconcile_sale_cash(leaf(), CashPools({(): {}}), {'rub': D(10)},
+                                 {(): D(0)}, market(),
+                                 [CashProceeds({(): D(1)}, {'rub': D(10)}, 'rub')]).pools
     assert not result.total('rub')
 
 

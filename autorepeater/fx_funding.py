@@ -488,9 +488,11 @@ def _funding_context(strategy, snapshot, ownership, marks, rules, inputs):
         raise ValueError('funding requires an explicit FX snapshot')
     headroom = cash_headroom(strategy, ownership, marks)
     reserves = reserve_shares(strategy, marks, rules, fx)
-    cash = inputs.cash if inputs.cash is not None else initial_cash_pools(
-        strategy, ownership, marks, snapshot.available_cash, fx,
-        preferences=_cash_preferences(strategy, ownership, marks, rules, reserves, fx))
+    cash = inputs.cash
+    if cash is None:
+        cash = initial_cash_pools(
+            snapshot.available_cash, headroom, fx,
+            preferences=_cash_preferences(strategy, ownership, marks, rules, reserves, fx))
     if set(cash.balances) - set(headroom):
         raise ValueError('cash pools require leaf owners')
     for currency in {code for money in (*cash.balances.values(), cash.protected) for code in money}:

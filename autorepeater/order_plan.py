@@ -5,7 +5,7 @@ from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from typing import Literal
 
 from autorepeater import reporting
-from autorepeater.cash_pools import allocate_money, cash_bound, spending_limits
+from autorepeater.cash_pools import initial_rub_cash_pools, spending_limits
 from autorepeater.execution_data import ExecutionSnapshot, TradeRules
 from autorepeater.fx_funding import FundingInputs, FundingPlan, build_funding_plan
 from autorepeater.order_intent import OrderIntent, take_pieces, validate_intent
@@ -247,8 +247,8 @@ def prepare_order_preview(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
             for uid, quantity in node.unassigned.items():
                 area.setdefault(uid, quantity)
     _validate_inputs(strategy, snapshot, ownership, marks, rules)
-    money = allocate_money(cash_bound(snapshot, rules),
-                           spending_limits(strategy, ownership, marks))
+    cash = initial_rub_cash_pools(snapshot, rules, spending_limits(strategy, ownership, marks))
+    money = {path: amounts['rub'] for path, amounts in cash.balances.items()}
     return ownership, money
 
 

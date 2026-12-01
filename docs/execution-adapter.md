@@ -85,15 +85,20 @@ order price nor `total_order_amount` nor target marks establish settled cash.
 The same readiness/position polling window runs after each confirmed BUY
 when more purchases remain; temporary post-purchase blocking must not abandon
 the whole remaining queue immediately. Already submitted UIDs are not resubmitted.
-The SDK order adapter therefore leaves neutral `ExecutionReceipt.cash`
-empty. A receipt from an executor with documented net monetary facts may
-provide those facts per currency: execution attributes them to the sale's
-owners and permitted recipients, capped by fresh global availability and own
-limits. Unknown sale money cannot fund isolated pools; those purchases defer
-with INFO. Fresh global money may fund a common pool only when every seller
-can fund every recipient. It is never assigned to an isolated seller from
-the account cash delta. This receipt field is used by the neutral funding
-protocol and is not an SDK proceeds estimate.
+The SDK order adapter leaves `ExecutionReceipt.cash` empty. An executor with
+documented net cash facts may report them in native units per currency key. Each
+accepted SELL supplies its complete cash map, expected settlement currency and
+original owner quantities to the shared calculation. Invalid currency codes or
+duplicate keys after case normalization stop the sale queue with an
+`OrderExecutionError` that retains previously accepted receipts. A zero entry confirms
+zero proceeds in that currency. If the expected currency key is absent, its
+amount is unknown even when another currency is present. Known proceeds follow
+the shares sold and the redistribution rights of the original owners. A scoped
+SELL with an unknown amount logs its UID and expected currency at INFO. Its dependent buys require another
+permitted source. Shared cash can fund purchases only in the expected currency
+of an unknown SELL after known credits, and only when every original owner of
+every SELL in the pass can fund every leaf. The calculator records such use
+separately from proved credits. [Cash-pool contract](agents/contracts.md#денежные-пулы-и-зачёт-sell)
 
 ## Broker receipts and request identity
 
@@ -395,14 +400,23 @@ no invented future cap. Only refreshed broker facts may authorize it after FX.
 The legacy `OrderPlan.buys` remains available; SDK runtime consumes
 `OrderPlan.funding` through the separate executor below.
 
-`CashPools` stores immutable native balances by owner/path and protected funds.
-RUB security spending ceilings exclude reserve once; actual/own money bounds
-never subtract floor again, including after a commission. The full leaf money
-allowance includes its reserve, while internal COMPOSITE unallocated money stays
-protected. Matching existing currency is assigned before another currency takes
-its allowance. Exact proceeds follow the same `sale_paths` helper as RUB runtime;
-unknown scoped proceeds remain deferred (#9), and fresh global money never
-attributes them. No persistent ledger or receipt cash fabrication is introduced.
+`CashPools` stores immutable money by owner path and currency and tracks
+protected funds per currency. The security spending ceiling deducts `cash_floor`
+once. The full leaf money allowance includes the owner's reserve. Child budgets
+already exclude unallocated COMPOSITE budget. Automatic native allocation first
+matches existing currencies to purchase needs and protects the excess. The RUB
+preview leaves excess RUB unassigned. Native planning with explicit cash keeps
+the supplied protection and validates the assignments against cash and headroom.
+
+After settlement, both executions shrink old assignments proportionally in
+each deficient currency and defer if physical cash cannot cover protected funds.
+The RUB executor applies the RUB security ceiling per leaf and caps the whole
+RUB pool at the greatest eligible own money limit. It calculates known credits
+in SELL order before capping them proportionally. Native execution uses the
+full leaf cash allowance, applies availability as each share is credited and
+checks each instrument's own caps before a trade. Native execution attributes
+a documented SELL fee separately if the cash map is empty. Net cash credited
+from a populated map already accounts for the fee.
 
 Reserve shares use each leaf's target RUB values by settlement currency;
 conversion of an allowance rounds down at Decimal precision28 so recurring
@@ -474,11 +488,14 @@ holdings and new own GetMaxLots must also permit each subsequent buy. Incomplete
 monetary facts still cause a fresh account/cap read after FX, then defer dependencies
 without fabricating exact `cash` or attributing a balance delta.
 
-After each buy, conservative owner debits include the observed fee bound;
-remaining security ceilings debit the total conservatively without adding ACI.
-Floor is never subtracted from actual/own money. Further buys wait for fresh
-readiness/positions and reread caps. Bought UIDs and FX routes are not resubmitted
-in this pass. Reverse RUB proceeds cannot finance another foreign route, and
+After each confirmed native BUY, the conservative debit including the fee must
+fit each original owner's money, including the owner's reserve. Security capacity
+decreases by confirmed pieces at the original RUB marks. The neutral RUB executor
+also reduces its purchase projection by confirmed pieces at the original marks
+for both populated and empty BUY cash maps. Further buys wait for fresh readiness
+and positions and use fresh physical money, own money limits and whole-lot caps.
+Bought UIDs and FX routes are not resubmitted in this pass. Reverse RUB proceeds
+cannot finance another foreign route, and
 currency remainders are never automatically exchanged back. All security-sale
 receipts participate together in shared/scoped funding; a late common seller
 cannot unlock earlier unknown isolated proceeds (#9). Price/cap changes can
