@@ -61,7 +61,6 @@ def test_runner_installs_sync_deadline_before_enter(monkeypatch, mode):
                                     __exit__=Mock(return_value=False))
     monkeypatch.setattr(runner_module, 'Client', constructor)
     monkeypatch.setattr(runner_module, 'print_all_portfolio', Mock())
-    monkeypatch.setattr(runner_module, 'configure_local_logging', Mock())
     monkeypatch.setattr(runner_module, 'AutoRepeater', Mock())
     prepared = PreparedStrategy(lambda _: Mock(), None, 'source')
     runner = runner_module.Runner('synthetic', prepared, 'account')

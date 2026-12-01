@@ -517,12 +517,19 @@ Machine evidence keeps its existing compact filters and schemas.
 
 `LOG_LEVEL` accepts INFO (default) or DEBUG, case-insensitively with surrounding
 whitespace stripped; empty/other values fail configuration before Client.
-Local and cloud configure the application logger only, without duplicate
-handlers or replacing the cloud JSON formatter. CLI `--debug` remains dry-run;
-LOG_LEVEL does not change trade permissions or add broker reads.
+The CLI and cloud entrypoints configure logging. Direct Runner callers configure
+their own output. Each cloud entry restores one JSON handler on the root logger
+for stderr and reuses its formatter. Root runs at INFO. `LOG_LEVEL` sets the
+`tinkoffBot` level, and explicit levels on third-party loggers are preserved.
+Handlers on loggers that propagate to root are detached without closing so each
+record has one route to the JSON handler. Branches that stop propagation before
+root and direct stdout or stderr writes keep their own output. CLI `--debug`
+controls dry-run, independently of `LOG_LEVEL`.
 
-`tinvest_account_overview` owns an independent read-only browse in Runner.run;
-run_sync does not browse accounts. GetAccounts, each GetPortfolio and metadata
+`tinvest_account_overview` owns the independent read-only browse started by
+`main.py --overview` or the compatible CLI with strategy options and no
+destination. `Runner.run()` and `Runner.run_sync()` use only trading flow reads.
+GetAccounts, each GetPortfolio and metadata
 FindInstrument use call_once with no retry. Shared public portfolio_entry and
 instrument_matches detach the same own PortfolioEntry/InstrumentMatch values
 used by TInvestStrategyData without changing trading conversion or calls.
@@ -549,8 +556,8 @@ is retained. exact_sum groups broker totals by currency with no FX conversion;
 any missing account/total labels every known sum incomplete subtotal and counts
 unavailable accounts. Metadata failure alone does not make proven totals incomplete.
 Bond/other lines show quantity and broker quote units without inventing money values.
-Overview snapshots/cache never reach AutoRepeater: fresh trading reads, permissions,
-budgets and fail-stop checks remain independent even after a selected overview failure.
+Overview snapshots and their cache stay in the overview adapter. The trading flow
+reads fresh data and applies its own permissions, budgets and fail-stop checks.
 
 `tinvest_values.decimal_value(value, context)` shares the original strategy/execution
 units/nano arithmetic and errors, including Decimal-context sensitivity; execution

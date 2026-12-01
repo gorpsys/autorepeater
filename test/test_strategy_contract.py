@@ -365,7 +365,6 @@ def fixture_launch(monkeypatch):
     strategies.register_algorithm('INDEPENDENT', AlgorithmDefinition(prepare, create))
     with patch.object(runner_module, 'Client', autospec=True) as sdk_client, \
             patch.object(runner_module, 'TInvestStrategyData', return_value=data) as adapter, \
-            patch.object(runner_module, 'configure_local_logging'), \
             patch('autorepeater.serverless.configure_yc_logging'):
         sdk_client.return_value.__enter__.return_value = client
         yield client, data, prepare, create, sdk_client, adapter
@@ -482,7 +481,7 @@ def test_independent_algorithm_launches(entrypoint, invalid_config, launch, monk
     assert_launch_execution(launch, streaming)
 
 
-def assert_launch_execution(launch, streaming, *, browse=False):
+def assert_launch_execution(launch, streaming):
     """Verify the unchanged Runner and engine respect the independent strategy's contract."""
     from autorepeater import runner as runner_module
     from t_tech import invest
@@ -498,9 +497,8 @@ def assert_launch_execution(launch, streaming, *, browse=False):
     count = 3 if streaming else 1
     assert data.get_last_prices.call_args_list == [call(['uid'])] * count
     assert data.position_events.call_args_list == ([call(('dst',))] * 2 if streaming else [])
-    assert client.users.get_accounts.call_args_list == ([call()] if streaming else [])
-    assert client.instruments.find_instrument.call_args_list == (
-        [call(query='foreign')] if browse else [])
+    client.users.get_accounts.assert_not_called()
+    client.instruments.find_instrument.assert_not_called()
     client.orders.post_order.assert_called_once_with(
         instrument_id='uid', quantity=16, direction=invest.OrderDirection.ORDER_DIRECTION_BUY,
         account_id='dst', order_type=invest.OrderType.ORDER_TYPE_BESTPRICE, order_id=ANY)
@@ -513,21 +511,12 @@ def assert_launch_execution(launch, streaming, *, browse=False):
 @pytest.mark.parametrize('mode', ['run', 'run_sync'])
 @pytest.mark.parametrize('level', [logging.INFO, logging.DEBUG])
 def test_runner_display_and_diagnostics_keep_sdk_calls_and_intents(mode, level, launch, caplog):
-    """Actual Runner/engine browse once only in CLI mode, then execute the same BUY."""
-    from t_tech import invest
+    """Actual Runner/engine trades without displaying other accounts."""
     from autorepeater import runner as runner_module, strategies
 
     client = launch[0]
     destination = client.operations.get_portfolio.return_value
-    foreign = invest.PortfolioResponse(positions=[invest.PortfolioPosition(
-        instrument_uid='foreign', instrument_type='share',
-        current_price=invest.MoneyValue('rUb', 1, 1), quantity=invest.Quotation(2, 0))])
-    client.operations.get_portfolio.side_effect = lambda account_id: (
-        foreign if account_id == 'other' else destination)
-    client.users.get_accounts.return_value = invest.GetAccountsResponse(accounts=[
-        invest.Account(id='other', name='Other')])
-    client.instruments.find_instrument.return_value = invest.FindInstrumentResponse(instruments=[
-        invest.InstrumentShort(uid='foreign', ticker='FOREIGN', name='Foreign')])
+    client.users.get_accounts.side_effect = AssertionError('overview must not open')
     runner = runner_module.Runner(
         'test-token', strategies.prepare_strategy('INDEPENDENT', 'quote:uid'), 'dst')
     with caplog.at_level(level, logger=LOGGER_NAME):
@@ -536,12 +525,9 @@ def test_runner_display_and_diagnostics_keep_sdk_calls_and_intents(mode, level, 
                 runner.run()
         else:
             runner.run_sync()
-    assert_launch_execution(launch, mode == 'run', browse=mode == 'run')
-    assert client.instruments.find_instrument.call_args_list == (
-        [call(query='foreign')] if mode == 'run' else [])
-    assert client.operations.get_portfolio.call_args_list == (
-        ([call(account_id='other')] if mode == 'run' else [])
-        + [call(account_id='dst')] * (6 if mode == 'run' else 2))
+    assert_launch_execution(launch, mode == 'run')
+    assert client.operations.get_portfolio.call_args_list == [
+        call(account_id='dst')] * (6 if mode == 'run' else 2)
     assert client.operations.get_positions.call_args_list == [
         call(account_id='dst')] * (6 if mode == 'run' else 2)
     assert client.orders.get_orders.call_args_list == [
@@ -557,7 +543,6 @@ def test_runner_display_and_diagnostics_keep_sdk_calls_and_intents(mode, level, 
                  if record.message.startswith('SDK response:')]
     assert bool(responses) == (level == logging.DEBUG)
     assert all(record.levelno == logging.DEBUG for record in responses)
-    assert ('Foreign(FOREIGN) - 2.0 - rUb - 2.000000002' in caplog.messages) == (mode == 'run')
 
 
 def test_strategies_execute_in_sdk_blocked_subprocess():

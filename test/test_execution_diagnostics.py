@@ -183,16 +183,19 @@ def test_known_and_valued_positions_keep_existing_financial_display(caplog, kind
 
 @pytest.mark.parametrize('mode', ['run', 'run_sync'])
 def test_missing_destination_reports_info(execution, mode, caplog):
-    """The optional portfolio-view mode must explicitly say it does not trade."""
+    """A direct Runner invocation without a destination never trades."""
     _, client, _ = execution
-    with patch.object(runner_module, 'Client', autospec=True) as sdk, \
-            patch.object(runner_module, 'print_all_portfolio'), \
-            patch.object(runner_module, 'configure_local_logging'), \
+    with patch.object(runner_module, 'Client', autospec=True, spec_set=True) as sdk, \
+            patch.object(runner_module.Runner, '_create_repeater',
+                         autospec=True, spec_set=True) as engine, \
             caplog.at_level(logging.INFO, logger=LOGGER_NAME):
         sdk.return_value.__enter__.return_value = client
         runner = runner_module.Runner(
             'test-token', strategies.prepare_strategy('INDEX', 'IMOEX'), None)
-        getattr(runner, mode)()
+        assert getattr(runner, mode)() is None
+        if mode == 'run':
+            sdk.assert_not_called()
+            engine.assert_not_called()
     assert caplog.messages == [f'Skipping trading: destination account is not set; mode={mode}']
     assert caplog.records[0].levelno == logging.INFO
     client.operations.get_portfolio.assert_not_called()
@@ -202,36 +205,32 @@ def test_missing_destination_reports_info(execution, mode, caplog):
 @pytest.mark.parametrize('mode', ['run', 'run_sync'])
 @pytest.mark.parametrize('level', [logging.INFO, logging.DEBUG])
 def test_runner_boundary_failure_retains_diagnostics_cause_and_stops(mode, level, launch, caplog):
-    """Overview failure permits fresh trading reads, whose failure still stops effects."""
+    """A trading read failure retains diagnostics without fetching an account overview."""
     client = launch[0]
     error = RequestError(StatusCode.INTERNAL, 'server error: полная причина\nnext line',
                          Metadata('tracking-runner', '100', 9, 7, 'server metadata'))
     error.__cause__ = RuntimeError('original transport failure')
     client.operations.get_portfolio.side_effect = error
     if mode == 'run':
-        client.users.get_accounts.side_effect = error
         launch[1].position_events.side_effect = EndOfTestStream
+    client.users.get_accounts.side_effect = AssertionError('overview must not open')
     runner = runner_module.Runner(
         'outgoing-credential-only', strategies.prepare_strategy('INDEPENDENT', 'quote:uid'), 'dst')
     with caplog.at_level(level, logger=LOGGER_NAME), pytest.raises(
             EndOfTestStream if mode == 'run' else ExecutionDataError) as caught:
         getattr(runner, mode)()
     if mode == 'run':
-        client.users.get_accounts.assert_called_once_with()
-        assert 'overview unavailable' in caplog.messages
         assert any('Current pass stopped for destination dst' in message
                    for message in caplog.messages)
     else:
         assert caught.value.__cause__ is error
-        client.users.get_accounts.assert_not_called()
+    client.users.get_accounts.assert_not_called()
     assert client.operations.method_calls == [
         call.get_positions(account_id='dst'), call.get_portfolio(account_id='dst')]
     client.orders.get_orders.assert_called_once_with(account_id='dst')
     details = [record for record in caplog.records
                if record.message.startswith('SDK request failed:')]
-    assert len(details) == (2 if mode == 'run' else 1)
-    assert all(record.exc_info[1] is error for record in details)
-    record = details[0]
+    record, = details
     assert record.levelno == logging.ERROR
     assert str(error) in record.message
     assert record.sdk_details == error.details
@@ -255,7 +254,10 @@ def test_info_diagnostics_enabled_by_real_logging_configuration(configure, monke
     monkeypatch.setattr(logger, 'level', logging.WARNING)
     monkeypatch.setattr(logger, 'handlers', [])
     monkeypatch.setattr(logger, 'propagate', True)
-    monkeypatch.setattr(logging.getLogger(), 'level', logging.WARNING)
+    root = logging.getLogger()
+    monkeypatch.setattr(root, 'handlers', [])
+    monkeypatch.setattr(root, 'level', logging.WARNING)
+    monkeypatch.setattr(root.manager, 'loggerDict', {logger.name: logger})
     getattr(logging_config, configure)()
     assert logger.isEnabledFor(logging.INFO)
 
@@ -295,7 +297,10 @@ def test_log_level_configures_only_application_logger(configure, value, expected
     monkeypatch.setattr(logging_config.logger, 'level', logging.WARNING)
     monkeypatch.setattr(logging_config.logger, 'handlers', [])
     monkeypatch.setattr(logging_config.logger, 'propagate', True)
-    monkeypatch.setattr(logging.getLogger(), 'level', logging.WARNING)
+    root = logging.getLogger()
+    monkeypatch.setattr(root, 'handlers', [])
+    monkeypatch.setattr(root, 'level', logging.WARNING)
+    monkeypatch.setattr(root.manager, 'loggerDict', {LOGGER_NAME: logging_config.logger})
     getattr(logging_config, configure)()
     assert logging_config.logger.level == expected
     assert not logging.getLogger('third-party-probe').isEnabledFor(logging.DEBUG)
@@ -314,24 +319,316 @@ def test_invalid_log_level_fails_clearly_before_logging_changes(configure, value
     assert logging_config.logger.handlers == []
 
 
-def test_reconfiguration_keeps_cloud_handler_and_formatter(monkeypatch):
-    """Later local configuration updates level without replacing the cloud route."""
-    monkeypatch.setenv('LOG_LEVEL', 'INFO')
-    monkeypatch.setattr(logging_config.logger, 'handlers', [])
-    monkeypatch.setattr(logging_config.logger, 'propagate', True)
-    monkeypatch.setattr(logging_config.logger, 'level', logging.WARNING)
-    monkeypatch.setattr(logging.getLogger(), 'level', logging.WARNING)
+def _reject_json_constant(value):
+    raise ValueError(f'non-standard JSON constant: {value}')
+
+
+def _cloud_records(script):
+    result = subprocess.run([sys.executable, '-c', script], check=False,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return [json.loads(line, parse_constant=_reject_json_constant)
+            for line in result.stderr.splitlines()]
+
+
+@pytest.mark.parametrize('level', ['INFO', 'DEBUG'])
+def test_cloud_routes_existing_and_new_propagating_loggers_to_root(level):
+    """Resolve real parent links and preserve handlers still used by an isolated route."""
+    records = _cloud_records(fr'''
+import io
+import logging
+import os
+import sys
+from unittest.mock import patch
+
+from autorepeater import logging_config
+
+os.environ['LOG_LEVEL'] = {level!r}
+root = logging.getLogger()
+app = logging_config.logger
+vendor = logging.getLogger('vendor.transport')
+assert vendor.parent is root and not isinstance(root.manager.loggerDict['vendor'], logging.Logger)
+isolated = logging.getLogger('isolated')
+isolated.propagate = False
+child = logging.getLogger('isolated.child')
+isolated_stream = io.StringIO()
+shared = logging.StreamHandler(isolated_stream)
+child.addHandler(shared)
+vendor.addHandler(shared)
+vendor.setLevel(logging.DEBUG)
+root.addHandler(logging.StreamHandler(sys.stderr))
+app.addHandler(logging.StreamHandler(sys.stderr))
+app.propagate = False
+
+with patch.object(shared, 'close', wraps=shared.close) as close:
     logging_config.configure_yc_logging()
-    handler = logging_config.logger.handlers[0]
-    formatter = handler.formatter
-    monkeypatch.setenv('LOG_LEVEL', 'DEBUG')
-    logging_config.configure_local_logging()
+    owned, = root.handlers
+    formatter = owned.formatter
     logging_config.configure_yc_logging()
-    assert logging_config.logger.handlers == [handler]
-    assert handler.formatter is formatter
-    assert isinstance(formatter, logging_config.YcLoggingFormatter)
-    assert logging_config.logger.propagate is False
-    assert logging_config.logger.level == logging.DEBUG
+    assert root.handlers == [owned] and owned.formatter is formatter
+    assert app.propagate and not app.handlers and not vendor.handlers
+    assert child.propagate and child.handlers == [shared]
+    assert vendor.level == logging.DEBUG
+    close.assert_not_called()
+    child.info('independent info')
+
+assert isolated_stream.getvalue() == 'independent info\n'
+root.debug('root debug')
+root.info('root info')
+app.debug('app debug')
+app.info('app info')
+vendor.debug('explicit debug')
+vendor.info('explicit info')
+fresh = logging.getLogger('new.sdk')
+fresh.debug('inherited debug')
+fresh.info('inherited info')
+''')
+    expected = [('root', 'INFO', 'root info')]
+    if level == 'DEBUG':
+        expected.append((LOGGER_NAME, 'DEBUG', 'app debug'))
+    expected.extend([
+        (LOGGER_NAME, 'INFO', 'app info'),
+        ('vendor.transport', 'DEBUG', 'explicit debug'),
+        ('vendor.transport', 'INFO', 'explicit info'),
+        ('new.sdk', 'INFO', 'inherited info'),
+    ])
+    assert [(record['logger'], record['level'], record['message'])
+            for record in records] == expected
+
+
+def test_cloud_route_keeps_root_configured_while_replacing_handlers():
+    """Replacing an existing route never exposes an empty or doubled root."""
+    records = _cloud_records('''
+import logging
+import sys
+from unittest.mock import patch
+
+from autorepeater import logging_config
+
+root = logging.getLogger()
+root.addHandler(logging.StreamHandler(sys.stderr))
+add_handler = root.addHandler
+remove_handler = root.removeHandler
+
+def add_then_log(handler):
+    add_handler(handler)
+    logging.warning('during installation')
+
+def remove_then_log(handler):
+    remove_handler(handler)
+    logging.warning('during removal')
+
+with (
+    patch.object(root, 'addHandler', side_effect=add_then_log),
+    patch.object(root, 'removeHandler', side_effect=remove_then_log),
+):
+    logging_config.configure_yc_logging()
+
+assert len(root.handlers) == 1
+logging.warning('after normalization')
+''')
+    assert [record['message'] for record in records] == ['after normalization']
+
+
+def test_cloud_log_serializes_non_finite_extra_as_strings():
+    """Nested standard logging extras remain valid JSON for a strict reader."""
+    logger = logging.getLogger('vendor.metrics')
+    extra = {
+        'duration_ms': float('nan'),
+        'samples': [1.5, {'upper': float('inf'), 'lower': float('-inf')}],
+    }
+    log_record = logger.makeRecord(logger.name, logging.INFO, __file__, 0, 'literal Infinity',
+                                   (), None, extra=extra)
+    formatter = logging_config.YcLoggingFormatter('%(message)s %(level)s %(logger)s')
+    record = json.loads(formatter.format(log_record), parse_constant=_reject_json_constant)
+    assert record['message'] == 'literal Infinity'
+    assert record['duration_ms'] == 'NaN'
+    assert record['samples'] == [1.5, {'upper': 'Infinity', 'lower': '-Infinity'}]
+
+
+def test_cloud_log_retains_the_record_when_an_extra_cannot_be_encoded():
+    """Malformed structured extras must not turn a diagnostic into a text traceback."""
+    logger = logging.getLogger('vendor.metrics')
+    cycle = []
+    cycle.append(cycle)
+    extra = {'metrics': {('GET', '/health'): 1}, 'cycle': cycle, 'request': {'attempt': 1}}
+    with pytest.raises(RuntimeError) as raised:
+        raise RuntimeError('original cause')
+    exc_info = (raised.type, raised.value, raised.tb)
+    log_record = logger.makeRecord(logger.name, logging.ERROR, __file__, 0, 'snapshot',
+                                   (), exc_info, extra=extra)
+    formatter = logging_config.YcLoggingFormatter('%(message)s %(level)s %(logger)s')
+    record = json.loads(formatter.format(log_record), parse_constant=_reject_json_constant)
+    assert (record['logger'], record['level'], record['message']) == (
+        'vendor.metrics', 'ERROR', 'snapshot',
+    )
+    assert record['metrics'] == record['cycle'] == '<unserializable>'
+    assert record['request'] == {'attempt': 1}
+    assert 'RuntimeError: original cause' in record['exc_info']
+
+
+def test_cloud_restores_application_logger_after_external_dict_config():
+    """Restore application output while preserving third-party logger filtering."""
+    records = _cloud_records('''
+import logging
+import logging.config
+
+from autorepeater import logging_config
+
+logging_config.configure_yc_logging()
+app = logging_config.logger
+vendor = logging.getLogger('vendor.transport')
+logging.config.dictConfig({'version': 1, 'root': {'level': 'WARNING', 'handlers': []}})
+assert app.disabled and vendor.disabled
+
+logging_config.configure_yc_logging()
+app.info('application resumed')
+vendor.warning('vendor remains disabled')
+''')
+    assert [(record['logger'], record['message']) for record in records] == [
+        (LOGGER_NAME, 'application resumed'),
+    ]
+
+
+def test_warm_cloud_entry_restores_the_owned_handler_and_formatter():
+    """Both invocations configure the route before making the finite offline pass."""
+    records = _cloud_records('''
+import io
+import logging
+import os
+import sys
+from contextlib import nullcontext
+from unittest.mock import create_autospec, patch, sentinel
+
+from autorepeater import logging_config, runner, serverless
+from autorepeater.execution import ExecutionOutcome, ExecutionState
+from autorepeater.repeater import AutoRepeater
+from autorepeater.strategy_contract import PreparedStrategy, Strategy
+
+root = logging.getLogger()
+app = logging_config.logger
+app.propagate = False
+vendor = logging.getLogger('late.vendor')
+wrong_stream = io.StringIO()
+foreign = logging.StreamHandler(wrong_stream)
+strategy = create_autospec(Strategy, instance=True, spec_set=True)
+prepared = PreparedStrategy(lambda source: strategy, sentinel.source, 'offline')
+engine = create_autospec(AutoRepeater, instance=True, spec_set=True)
+event = {'queryStringParameters': {
+    'algoritm': 'INDEX', 'src': 'offline', 'dst': 'dst', 'token': 'offline',
+}}
+
+def sync(destination):
+    assert destination == 'dst'
+    app.info('app info')
+    app.debug('app debug')
+    vendor.info('vendor info')
+    return ExecutionOutcome(ExecutionState.NOOP, 'finished', 'no_execution')
+
+engine.sync_accounts.side_effect = sync
+os.environ['LOG_LEVEL'] = 'INFO'
+with (
+    patch.object(serverless, 'prepare_strategy', autospec=True, spec_set=True, return_value=prepared),
+    patch.object(runner.Runner, '_create_client', autospec=True, spec_set=True,
+                 return_value=nullcontext(sentinel.client)) as client,
+    patch.object(runner.Runner, '_create_repeater', autospec=True, spec_set=True, return_value=engine),
+):
+    first = serverless.handler(event, None)
+    owned, = root.handlers
+    formatter = owned.formatter
+    owned.set_name('cloud-output')
+    foreign.set_name(owned.name)
+    root.removeHandler(owned)
+    root.addHandler(foreign)
+    assert root.handlers == [foreign]
+    vendor.addHandler(foreign)
+    owned.setStream(wrong_stream)
+    owned.setFormatter(logging.Formatter('%(message)s'))
+    owned.setLevel(logging.WARNING)
+    owned.addFilter(lambda record: False)
+    app.propagate = False
+
+    os.environ['LOG_LEVEL'] = 'DEBUG'
+    assert serverless.handler(event, None) == first
+    assert first['headers']['X-Execution-Outcome'] == 'NOOP'
+    assert client.call_count == 2
+    assert client.call_args_list[0].args[0] is not client.call_args_list[1].args[0]
+
+assert root.handlers == [owned]
+assert owned.formatter is formatter and owned.stream is sys.stderr
+assert owned.level == logging.NOTSET and not owned.filters
+assert app.propagate and not app.handlers and not vendor.handlers
+assert wrong_stream.getvalue() == ''
+''')
+    launch = 'Launch: algoritm=INDEX src=offline dst=dst'
+    outcome = 'Pass outcome: state=NOOP stage=finished reason=no_execution confirmed_orders=0'
+    assert [(record['level'], record['message']) for record in records] == [
+        ('INFO', launch), ('INFO', 'app info'), ('INFO', 'vendor info'), ('INFO', outcome),
+        ('INFO', launch), ('INFO', 'app info'), ('DEBUG', 'app debug'),
+        ('INFO', 'vendor info'), ('INFO', outcome),
+    ]
+
+
+def test_concurrent_cloud_configuration_installs_exactly_one_handler():
+    """A second call enters the lock while the first is constructing its handler."""
+    records = _cloud_records('''
+from concurrent.futures import ThreadPoolExecutor
+import logging
+import os
+from threading import Event, current_thread
+from unittest.mock import patch
+
+from autorepeater import logging_config
+
+os.environ['LOG_LEVEL'] = 'INFO'
+lock = logging_config._yc_logging_lock
+constructing = Event()
+second_attempted = Event()
+allow_construction = Event()
+root = logging.getLogger()
+stream_handler = logging.StreamHandler
+
+class ObservedLock:
+    def __enter__(self):
+        if visit_first[0] is not current_thread():
+            second_attempted.set()
+        return lock.__enter__()
+
+    def __exit__(self, *exc_info):
+        return lock.__exit__(*exc_info)
+
+def build_handler(*args, **kwargs):
+    constructing.set()
+    assert allow_construction.wait(4)
+    return stream_handler(*args, **kwargs)
+
+def configure_first():
+    visit_first.append(current_thread())
+    logging_config.configure_yc_logging()
+
+visit_first = []
+with (
+    patch.object(logging_config, '_yc_logging_lock', ObservedLock()),
+    patch.object(logging, 'StreamHandler', side_effect=build_handler) as create,
+    patch.object(root, 'addHandler', wraps=root.addHandler) as install,
+    ThreadPoolExecutor(max_workers=2) as executor,
+):
+    first = executor.submit(configure_first)
+    try:
+        assert constructing.wait(4)
+        second = executor.submit(logging_config.configure_yc_logging)
+        assert second_attempted.wait(4)
+    finally:
+        allow_construction.set()
+    first.result(timeout=4)
+    second.result(timeout=4)
+
+create.assert_called_once()
+install.assert_called_once()
+assert root.handlers == [install.call_args.args[0]]
+root.info('one record')
+''')
+    assert [record['message'] for record in records] == ['one record']
 
 
 @pytest.mark.parametrize('configure', ['configure_local_logging', 'configure_yc_logging'])

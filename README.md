@@ -145,11 +145,23 @@ printf '\n'
 
 | Параметр | Значение |
 | --- | --- |
-| `--algoritm` | Алгоритм: ACCOUNT, INDEX или COMPOSITE. Параметр обязателен; написание именно `algoritm`. |
-| `-s` / `--src` | Точное поле `name` в JSON-конфиге выбранного алгоритма. Обязательно. |
-| `-d` | Идентификатор счёта назначения |
+| `--algoritm` | Алгоритм: ACCOUNT, INDEX или COMPOSITE. Обязателен в форме запуска с конфигом; написание именно `algoritm`. |
+| `-s` / `--src` | Точное поле `name` в JSON-конфиге выбранного алгоритма. Обязательно в форме запуска с конфигом. |
+| `-d` / `--dst` | Идентификатор счёта назначения. Без него форма запуска с конфигом выполняет только обзор. |
 | `--debug` | Прочитать API, построить и проверить планы, но не отправлять заявки |
+| `--overview` | Выполнить обзор портфелей без заявок. Используется отдельно от параметров стратегии, назначения и `--debug`. |
 | `--version` / `-v` | Вывести версию программы и завершиться; остальные параметры и токен не нужны |
+
+Для общего обзора портфелей задайте `INVEST_TOKEN` и выполните:
+
+```bash
+.venv/bin/python main.py --overview
+```
+
+Эта команда не требует конфига стратегии. Прежний вызов
+`main.py --algoritm INDEX -s IMOEX` без `--dst` сначала проверяет указанный
+конфиг, затем выполняет тот же обзор. При непустом `--dst` выбранная
+стратегия запускается без предварительного обхода всех счетов.
 
 Версию установленной копии можно проверить отдельно:
 
@@ -275,10 +287,12 @@ ALGORITM=INDEX SRC_ACCOUNT=MY_INDEX DST_ACCOUNT='<id_назначения>' ONE_
   .venv/bin/python - <<'PY'
 import os
 
+from autorepeater.logging_config import configure_local_logging
 from autorepeater.runner import Runner, RunnerParams
 from autorepeater.strategies import prepare_strategy
 
 debug = {"1": True, "0": False}[os.environ["ONE_SHOT_DEBUG"]]
+configure_local_logging()
 prepared = prepare_strategy(os.environ["ALGORITM"], os.environ["SRC_ACCOUNT"])
 outcome = Runner(
     token=os.environ["INVEST_TOKEN"],
@@ -296,6 +310,8 @@ PY
 `ONE_SHOT_DEBUG=1` только рассчитывает и проверяет планы.
 После проверки замена на `ONE_SHOT_DEBUG=0` **разрешает реальные заявки**.
 Это переменная данного примера, не параметр `main.py`.
+При прямом вызове `Runner` за настройку логирования отвечает вызывающий код.
+В примере `configure_local_logging()` включается до подготовки стратегии.
 Разовый проход не выводит общий список портфелей и не ждёт событий;
 следующий проход требует нового запуска. Для виртуальных денег используйте
 отдельный [пример песочницы](docs/sandbox-manual.md), а не sandbox-токен
@@ -963,8 +979,8 @@ SDK — библиотека для обращения к брокеру. Ада
 
 ### Подготовка стратегии
 
-CLI и облако один раз вызывают `prepare_strategy(algoritm, src)`
-до чтения токена. Результат `PreparedStrategy` хранит фабрику создания,
+Торговый CLI, облако и совместимый обзор с конфигом один раз вызывают
+`prepare_strategy(algoritm, src)` до чтения токена. Результат `PreparedStrategy` хранит фабрику создания,
 подготовленные данные и имя источника для вывода (`source_display`).
 
 `Runner(token, prepared_strategy, dst, params=RunnerParams(debug=False))`
@@ -1037,7 +1053,7 @@ should_rebalance(event, dst_account_id) -> bool
 | repeater.py | AutoRepeater(strategy, data, execution_data, executor): порядок расчёта и обработка событий |
 | runner.py, grpc_deadline.py | Создание `Client` и адаптеров; таймаут отдельных запросов с одним ответом (unary RPC) — не более 10 секунд для CLI и облака |
 | reporting.py, display_data.py, money.py, portfolio.py | Чистый вывод из собственных DTO, Decimal-форматирование и общий TargetPortfolio |
-| tinvest_account_overview.py | Независимый read-only обзор счетов в Runner.run; run_sync не делает обзор |
+| tinvest_account_overview.py | Адаптер read-only обзора счетов для отдельного запуска через CLI |
 | tinvest_values.py, tinvest_diagnostics.py, logging_config.py | Общая прежняя units/nano-конверсия адаптеров, диагностика SDK и настройка логов |
 | main.py, serverless.py, handler.py | CLI и облачные точки входа |
 
@@ -1045,10 +1061,11 @@ should_rebalance(event, dst_account_id) -> bool
 Стратегии также не импортируют друг друга или реестр.
 COMPOSITE создаёт уже подготовленных детей через `strategy_contract.create_strategy`.
 Для расчётных логов reporting использует загруженные данные, без новых запросов API.
-Обзор счетов в `Runner.run()` отдельно читает счета и их портфели, затем загружает
-имена/тикеры по уникальным UID. Ошибка одного портфеля явно отмечается и не мешает
-просмотру остальных; ошибка metadata оставляет UID вместо имени. `run_sync()`
-не просматривает все счета. Торговый проход независимо читает свежие данные.
+Отдельный обзор через CLI читает счета и их портфели, затем загружает
+имена и тикеры по уникальным UID. Ошибка одного портфеля явно отмечается
+и не мешает просмотру остальных. При ошибке метаданных выводится UID.
+`Runner.run()` и `Runner.run_sync()` обход всех счетов не выполняют.
+Торговый проход независимо читает свежие данные.
 
 `broker portfolio total` — оценка брокера из `total_amount_portfolio` с его валютой,
 не доступные деньги и не торговый бюджет. Отсутствующий/повреждённый итог явно
@@ -1503,6 +1520,10 @@ cp ../autorepeater-configs/index/my-index.json autorepeater/configs/my-index.jso
 
 Уровень логов функции задаётся переменной окружения `LOG_LEVEL=INFO` или `DEBUG`;
 query-параметром он не является. Облако не поддерживает dry-run.
+Точка входа функции настраивает один JSON-обработчик корневого логгера.
+Он принимает записи `tinkoffBot`, корневого логгера и остальных логгеров,
+которые передают ему записи. Подробнее о границах вывода в
+[документации диагностики](scripts/README.md#диагностика-приложения).
 Токен только для чтения не превращает запуск
 в расчётный режим без попыток исполнения.
 

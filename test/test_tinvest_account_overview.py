@@ -2,8 +2,9 @@
 from decimal import Decimal
 import logging
 import inspect
+import sys
 from types import SimpleNamespace
-from unittest.mock import call, create_autospec, patch
+from unittest.mock import ANY, call, create_autospec, patch
 
 import pytest
 from grpc import StatusCode
@@ -11,14 +12,17 @@ from t_tech.invest import (
     Account, FindInstrumentResponse, GetAccountsResponse, InstrumentShort,
     MoneyValue, PortfolioPosition, PortfolioResponse, Quotation, RequestError,
 )
+from t_tech.invest.constants import INVEST_GRPC_API
 from t_tech.invest.services import InstrumentsService, OperationsService, Services, UsersService
 
+import main as cli
 from autorepeater import reporting, runner as runner_module
 from autorepeater import tinvest_account_overview as overview
 from autorepeater.cash_facts import MoneyAmount
 from autorepeater.display_data import GetInstrumentException
 from autorepeater.execution import OrderExecutor
 from autorepeater.execution_data import AccountReadiness, ExecutionData
+from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
 from autorepeater.repeater import AutoRepeater
 from autorepeater.strategy_contract import Strategy
 from autorepeater.strategy_data import PortfolioSnapshot
@@ -227,14 +231,88 @@ def test_get_instrument_uses_exact_uid_and_preserves_lookup_failures(client):
     assert client.mock_calls == [call.instruments.find_instrument(query='uid')] * 3
 
 
-@pytest.mark.parametrize('failed_account', ['foreign', 'selected'])
-def test_runner_overview_failure_then_fresh_selected_failure(client, failed_account, caplog):
-    """The browse does not gate mainflow, whose independent failure still propagates."""
+@pytest.mark.parametrize('options, explicit', [
+    (['--overview'], True),
+    (['--algoritm', 'INDEX', '--src', 'IMOEX'], False),
+    (['--algoritm', 'INDEX', '--src', 'IMOEX', '--dst', '', '--debug'], False),
+], ids=['explicit', 'legacy-omitted-dst', 'legacy-empty-dst'])
+def test_cli_overview_uses_only_read_only_calls(monkeypatch, caplog, client, options, explicit):
+    """Overview bypasses FX settings and the engine while continuing past a failed account."""
+    monkeypatch.setattr(sys, 'argv', ['main.py', *options])
+    monkeypatch.setenv('INVEST_TOKEN', 'test-token')
+    monkeypatch.setenv('FX_PAIR_UIDS', 'invalid-json')
+    prepare = create_autospec(cli.prepare_strategy, spec_set=True)
+    runner = create_autospec(cli.Runner, spec_set=True)
+    fx_settings = create_autospec(
+        cli.RunnerParams.from_environment, spec_set=True,
+        side_effect=AssertionError('overview must not load FX settings'))
+    sdk = create_autospec(runner_module.Client, spec_set=True)
+    sdk.return_value.__enter__.return_value = client
+    monkeypatch.setattr(cli, 'configure_local_logging',
+                        create_autospec(cli.configure_local_logging, spec_set=True))
+    monkeypatch.setattr(cli, 'prepare_strategy', prepare)
+    monkeypatch.setattr(cli, 'Runner', runner)
+    monkeypatch.setattr(cli.RunnerParams, 'from_environment', fx_settings)
+    monkeypatch.setattr(runner_module, 'Client', sdk)
+    client.operations.get_portfolio.side_effect = [
+        RequestError(StatusCode.UNAVAILABLE, 'account unavailable', ()),
+        response(position(), total=MoneyValue('RUB', 7, 0))]
+
+    with caplog.at_level(logging.INFO, logger='tinkoffBot'):
+        cli.main()
+
+    if explicit:
+        prepare.assert_not_called()
+    else:
+        prepare.assert_called_once_with('INDEX', 'IMOEX')
+    fx_settings.assert_not_called()
+    runner.assert_not_called()
+    sdk.assert_called_once_with(token='test-token', target=INVEST_GRPC_API, interceptors=[ANY])
+    interceptor, = sdk.call_args.kwargs['interceptors']
+    assert isinstance(interceptor, UnaryDeadlineInterceptor)
+    assert interceptor.timeout == 10
+    sdk.return_value.__enter__.assert_called_once_with()
+    sdk.return_value.__exit__.assert_called_once_with(None, None, None)
+    assert client.mock_calls == [
+        call.users.get_accounts(),
+        call.operations.get_portfolio(account_id='a'),
+        call.operations.get_portfolio(account_id='b'),
+        call.instruments.find_instrument(query='uid'),
+    ]
+    assert 'portfolio unavailable: account=a' in caplog.messages
+    assert 'Company(TICK) - 2.000000001 - rUb - 198.000000099' in caplog.messages
+    assert ('Skipping trading: destination account is not set; mode=run'
+            in caplog.messages) is not explicit
+
+
+def test_cli_overview_closes_client_on_unexpected_error(monkeypatch, client):
+    """An unexpected adapter exception is delivered after closing the SDK client."""
+    monkeypatch.setattr(sys, 'argv', ['main.py', '--overview'])
+    monkeypatch.setenv('INVEST_TOKEN', 'test-token')
+    sdk = create_autospec(runner_module.Client, spec_set=True)
+    sdk.return_value.__enter__.return_value = client
+    sdk.return_value.__exit__.return_value = False
+    monkeypatch.setattr(runner_module, 'Client', sdk)
+    monkeypatch.setattr(cli, 'configure_local_logging',
+                        create_autospec(cli.configure_local_logging, spec_set=True))
+    error = RuntimeError('unexpected overview failure')
+    client.users.get_accounts.side_effect = error
+
+    with pytest.raises(RuntimeError) as raised:
+        cli.main()
+
+    assert raised.value is error
+    sdk.return_value.__exit__.assert_called_once_with(RuntimeError, error, ANY)
+    assert client.mock_calls == [call.users.get_accounts()]
+
+
+def test_runner_starts_without_reading_unavailable_overview(client, caplog):
+    """Mainflow reads its own destination even when an overview would fail."""
     from test.test_order_plan import destination  # pylint: disable=import-outside-toplevel
 
-    client.users.get_accounts.return_value.accounts[0].id = failed_account
+    client.users.get_accounts.side_effect = AssertionError('overview must not open')
     failure = RequestError(StatusCode.UNAVAILABLE, 'fresh selected account', ())
-    client.operations.get_portfolio.side_effect = [ValueError('foreign'), response(), failure]
+    client.operations.get_portfolio.side_effect = failure
     runner = object.__new__(runner_module.Runner)
     runner.dst = 'selected'
     strategy = create_autospec(Strategy, instance=True, spec_set=True)
@@ -246,16 +324,16 @@ def test_runner_overview_failure_then_fresh_selected_failure(client, failed_acco
     executor = create_autospec(OrderExecutor, instance=True, spec_set=True)
     data = TInvestStrategyData(client)
     engine = AutoRepeater(strategy, data, execution, executor)
-    with patch.object(runner, '_create_client') as factory, \
+    with patch.object(runner, '_create_client', autospec=True, spec_set=True) as factory, \
             patch.object(runner, '_create_repeater', return_value=engine), \
-            patch.object(data, 'position_events',
+            patch.object(data, 'position_events', autospec=True, spec_set=True,
                          side_effect=RuntimeError('end test after pass')), \
             caplog.at_level(logging.INFO, logger='tinkoffBot'):
         factory.return_value.__enter__.return_value = client
         with pytest.raises(RuntimeError, match='end test after pass'):
             runner.run()
-    assert client.operations.get_portfolio.call_args_list == [
-        call(account_id=failed_account), call(account_id='b'), call(account_id='selected')]
+    client.users.get_accounts.assert_not_called()
+    client.operations.get_portfolio.assert_called_once_with(account_id='selected')
     assert any('Current pass stopped for destination selected' in line for line in caplog.messages)
     strategy.allocation_profile.assert_not_called()
     execution.get_trade_rules.assert_not_called()

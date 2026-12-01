@@ -1073,7 +1073,6 @@ def test_registered_factory_result_is_validated_before_client(
                         AlgorithmDefinition(lambda src, context: src, factory))
 
     with patch.object(runner_module, 'Client', autospec=True) as sdk_client, \
-            patch.object(runner_module, 'configure_local_logging', autospec=True), \
             pytest.raises(TypeError, match=member):
         runner_module.Runner('test-token', strategies.prepare_strategy('BROKEN', 'BROKEN'), '5')
 
@@ -1257,11 +1256,10 @@ def test_skipped_event_reporting_uses_only_strategy_diagnostics(caplog):
 
 @pytest.mark.parametrize('method', ['run', 'run_sync'])
 def test_runner_reporting_integration(method, client, caplog):
-    """Only the explicitly named local browse reads every user's portfolio."""
-    engine = Mock(spec_set=['set_debug', 'sync_accounts', 'mainflow'])
+    """Neither trading route reads or displays the account overview."""
+    engine = create_autospec(AutoRepeater, instance=True, spec_set=True)
     engine.mainflow.side_effect = TestException()
-    with patch.object(runner_module, 'Client', autospec=True) as sdk_client, \
-            patch.object(runner_module, 'configure_local_logging', autospec=True), \
+    with patch.object(runner_module, 'Client', autospec=True, spec_set=True) as sdk_client, \
             patch.object(runner_module.Runner, '_create_repeater', return_value=engine), \
             caplog.at_level(logging_config.IMPORTANT, logger=logging_config.LOGGER_NAME):
         sdk_client.return_value.__enter__.return_value = client
@@ -1275,12 +1273,10 @@ def test_runner_reporting_integration(method, client, caplog):
             runner.run_sync()
         sdk_client.return_value.__exit__.assert_called_once()
 
-    expected_accounts = ['1', '2'] if method == 'run' else []
-    assert client.operations.get_portfolio.call_args_list == [
-        call(account_id=account) for account in expected_accounts]
-    assert client.users.get_accounts.call_args_list == ([call()] if method == 'run' else [])
+    client.operations.get_portfolio.assert_not_called()
+    client.users.get_accounts.assert_not_called()
     getattr(engine, 'mainflow' if method == 'run' else 'sync_accounts').assert_called_once_with('5')
-    assert any('account name' in message for message in caplog.messages) == (method == 'run')
+    assert not any('account name' in message for message in caplog.messages)
     client.orders.post_order.assert_not_called()
 
 
@@ -1291,8 +1287,7 @@ def test_runner_reporting_integration(method, client, caplog):
 ])
 def test_runner_invalid_source_before_client(method, src, message, client):
     """Both launch modes reject invalid sources in the constructor before opening SDK."""
-    with patch.object(runner_module, 'Client', autospec=True) as sdk_client, \
-            patch.object(runner_module, 'configure_local_logging', autospec=True):
+    with patch.object(runner_module, 'Client', autospec=True) as sdk_client:
         sdk_client.return_value.__enter__.return_value = client
         with pytest.raises(strategies.UnsupportedSourceError, match=message):
             runner = runner_module.Runner(
@@ -1729,7 +1724,7 @@ def test_cloud_sync_error(invest_environment):
 @pytest.mark.parametrize(
     'arguments, src, dst, params',
     [
-        (['-s', '4'], '4', None, RunnerParams(debug=False)),
+        (['-s', '4', '-d', '5'], '4', '5', RunnerParams(debug=False)),
         (['-s', '4', '-d', '5', '--debug'],
          '4', '5', RunnerParams(debug=True)),
     ],
@@ -1750,12 +1745,13 @@ def test_cli(arguments, src, dst, params, invest_environment):
 def test_cli_script(invest_environment):
     """Executing main.py invokes the local runner without connecting to the API."""
     invest_environment.setenv('INVEST_TOKEN', 'cli-token')
-    invest_environment.setattr(sys, 'argv', ['main.py', '--algoritm', 'ACCOUNT', '-s', '4'])
+    invest_environment.setattr(sys, 'argv',
+                               ['main.py', '--algoritm', 'ACCOUNT', '-s', '4', '-d', '5'])
     with patch.object(runner_module, 'Runner', autospec=True) as runner_class:
         runpy.run_path('main.py', run_name='__main__')
         runner_class.assert_called_once_with(
             token='cli-token', prepared_strategy=strategies.prepare_strategy('ACCOUNT', '4'),
-            dst=None,
+            dst='5',
             params=RunnerParams(debug=False))
         runner_class.return_value.run.assert_called_once_with()
 
@@ -1792,17 +1788,23 @@ def test_local_logging(monkeypatch):
 )
 def test_cloud_logging(level, expected, monkeypatch):
     """Repeated cloud calls reuse a single handler and emit Yandex JSON levels."""
+    root = logging.getLogger()
     logger = logging_config.logger
+    monkeypatch.delenv('LOG_LEVEL', raising=False)
+    monkeypatch.setattr(root, 'handlers', [])
+    monkeypatch.setattr(root, 'level', logging.WARNING)
+    monkeypatch.setattr(root.manager, 'loggerDict', {logger.name: logger})
     monkeypatch.setattr(logger, 'handlers', [])
     monkeypatch.setattr(logger, 'level', logging.NOTSET)
     monkeypatch.setattr(logger, 'propagate', True)
     logging_config.configure_yc_logging()
-    first_handler = logger.handlers[0]
+    first_handler, = root.handlers
     logging_config.configure_yc_logging()
 
-    assert logger.handlers == [first_handler]
+    assert root.handlers == [first_handler]
+    assert not logger.handlers
     assert logger.level == logging.INFO
-    assert logger.propagate is False
+    assert logger.propagate is True
     record = logging.LogRecord(logger.name, level, __file__, 0, 'sync %s', ('complete',), None)
     result = json.loads(first_handler.format(record))
     assert result['message'] == 'sync complete'
@@ -2050,7 +2052,7 @@ def test_configured_index_entrypoints(configured_indexes, monkeypatch, entrypoin
             patch.object(runner_module, 'TInvestExecutionData', autospec=True,
                          return_value=execution), \
             patch.object(runner_module, 'print_all_portfolio', autospec=True), \
-            patch.object(runner_module, 'configure_local_logging', autospec=True), \
+            patch.object(cli, 'configure_local_logging', autospec=True), \
             patch.object(serverless, 'configure_yc_logging', autospec=True):
         with pytest.raises(TestException):
             if entrypoint == 'cli':

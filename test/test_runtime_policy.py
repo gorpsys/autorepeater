@@ -406,7 +406,8 @@ def test_entrypoints_use_same_real_engine(runtime, monkeypatch, entrypoint, empt
     monkeypatch.setattr(cli, 'prepare_strategy', lambda *_: prepared)
     monkeypatch.setattr(serverless, 'prepare_strategy', lambda *_: prepared)
     monkeypatch.setattr(serverless, 'configure_yc_logging', Mock())
-    monkeypatch.setattr(runner_module, 'configure_local_logging', Mock())
+    monkeypatch.setattr(cli, 'configure_local_logging',
+                        create_autospec(cli.configure_local_logging, spec_set=True))
     monkeypatch.setattr(runner_module, 'print_all_portfolio', Mock())
     engine = AutoRepeater(strategy, data, execution, executor)
     strategy.event_accounts.return_value = ('dst',)
