@@ -9,6 +9,10 @@ from autorepeater.strategy_contract import UnsupportedSourceError
 ConfigT = TypeVar('ConfigT')
 
 
+def ignore_config_warning(_message: str) -> None:
+    """Leave the diagnostic unreported when no caller consumes warnings."""
+
+
 @dataclass
 class Candidate(Generic[ConfigT]):
     """One parsed document or its diagnostic, without assuming a config schema."""

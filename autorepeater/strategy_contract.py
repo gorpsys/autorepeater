@@ -1,8 +1,9 @@
 """Shared structural contract and runtime validation for strategies."""
-from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Protocol, cast
+from collections.abc import Callable, Generator
+from dataclasses import dataclass, field
+from typing import Any, Protocol, cast
 
+from autorepeater.diagnostic_facts import Fact, preserve_step_stop
 from autorepeater.strategy_plan import AllocationProfile, StrategyContext, StrategyPlan
 from autorepeater.strategy_data import PositionEvent, StrategyData
 
@@ -11,12 +12,26 @@ class UnsupportedSourceError(ValueError):
     """The selected algorithm cannot prepare this source."""
 
 
+# Each callback uses the strategy and snapshot types of the paired factory.
+SnapshotSteps = Callable[[Any, StrategyData], Generator[Fact, None, object]]
+PlanSteps = Callable[[Any, Any, StrategyContext], Generator[Fact, None, StrategyPlan]]
+
+
+@dataclass(frozen=True)
+class StrategyDiagnostics:
+    """Optional fact-producing operations paired with a strategy factory."""
+
+    snapshot_steps: SnapshotSteps | None = None
+    plan_steps: PlanSteps | None = None
+
+
 @dataclass(frozen=True)
 class PreparedStrategy:
     """One launch's factory and opaque prepared source, with a display label."""
     create: Callable[[object], 'Strategy']
     prepared_source: object
     source_display: str
+    diagnostics: StrategyDiagnostics | None = field(default=None, kw_only=True)
 
 
 class PreparationContext(Protocol):  # pylint: disable=too-few-public-methods
@@ -31,6 +46,7 @@ class AlgorithmDefinition:
     """Separate source preparation from strategy construction."""
     prepare_source: Callable[[str, PreparationContext], object]
     create: Callable[[object], 'Strategy']
+    diagnostics: StrategyDiagnostics | None = field(default=None, kw_only=True)
 
 
 class Strategy(Protocol):
@@ -50,6 +66,26 @@ class Strategy(Protocol):
 
     def should_rebalance(self, event: PositionEvent, dst_account_id: str) -> bool:
         """Decide strictly bool from one event without data reads or logging."""
+
+
+def iter_strategy_snapshot(strategy: Strategy, data: StrategyData, *,
+                           diagnostics: StrategyDiagnostics | None = None
+                           ) -> Generator[Fact, None, object]:
+    """Use the configured steps or call the public snapshot method once."""
+    with preserve_step_stop():
+        if diagnostics is not None and diagnostics.snapshot_steps is not None:
+            return (yield from diagnostics.snapshot_steps(strategy, data))
+        return strategy.load_snapshot(data)
+
+
+def iter_strategy_plan(strategy: Strategy, snapshot: object, context: StrategyContext, *,
+                       diagnostics: StrategyDiagnostics | None = None
+                       ) -> Generator[Fact, None, StrategyPlan]:
+    """Use the configured steps or call the public planning method once."""
+    with preserve_step_stop():
+        if diagnostics is not None and diagnostics.plan_steps is not None:
+            return (yield from diagnostics.plan_steps(strategy, snapshot, context))
+        return strategy.build_plan(snapshot, context)
 
 
 def validate_strategy(strategy: object) -> Strategy:

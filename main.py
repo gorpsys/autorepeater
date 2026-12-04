@@ -3,7 +3,7 @@
 import os
 import argparse
 
-from autorepeater import __version__
+from autorepeater import __version__, reporting
 from autorepeater.logging_config import configure_local_logging
 from autorepeater.reporting import print_missing_destination
 from autorepeater.runner import Runner, RunnerParams, run_account_overview
@@ -33,7 +33,7 @@ def main() -> None:
         run_account_overview(os.environ["INVEST_TOKEN"])
         return
 
-    prepared = prepare_strategy(args.algoritm, args.src)
+    prepared = prepare_strategy(args.algoritm, args.src, warn=reporting.print_config_warning)
     invest_token = os.environ["INVEST_TOKEN"]
     if not args.dst:
         run_account_overview(invest_token)

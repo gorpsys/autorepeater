@@ -8,16 +8,17 @@ import logging
 from time import monotonic, sleep
 from typing import Protocol
 
+from autorepeater import reporting
 from autorepeater.cash_facts import OrderAmounts
 from autorepeater.cash_pools import allocate_rub_after_sales, cash_bound
+from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.execution_data import (
     ExecutionData, ExecutionDataError, ExecutionSnapshot, TradeRules,
 )
 from autorepeater.money import format_decimal, format_decimal_map
 from autorepeater.order_intent import OrderIntent, validate_intent
-from autorepeater.order_plan import OrderPlan, ready, validate_rules
-from autorepeater.purchase_plan import has_buy_delta, purchase_intents
-from autorepeater.reporting import print_order_money
+from autorepeater.order_plan import OrderPlan, snapshot_deferral, validate_rules
+from autorepeater.purchase_plan import has_buy_delta, purchase_intent_steps
 from autorepeater.strategy_plan import (
     ZERO, difference, exact_product, exact_sum, validate_map, validate_plan,
 )
@@ -194,8 +195,17 @@ def _submit(account_id: str, intent: OrderIntent, executor: OrderExecutor, *,
     LOGGER.info('Confirmed order: uid=%s side=%s order_id=%s status=%s requested=%d executed=%d',
                 receipt.uid, receipt.side, receipt.order_id, receipt.status,
                 receipt.lots_requested, receipt.lots_executed)
-    print_order_money(receipt)
+    reporting.print_order_money(receipt)
     return receipt
+
+
+def ready_with_diagnostics(snapshot: ExecutionSnapshot, stage: str = 'planning') -> bool:
+    """Emit any loaded readiness blocker and return the readiness decision."""
+    deferred = snapshot_deferral(snapshot, stage)
+    if deferred is None:
+        return True
+    reporting.emit_diagnostic(deferred)
+    return False
 
 
 def _fresh(account_id: str, data: ExecutionData, uids: Sequence[str], *, valuation=None
@@ -207,7 +217,7 @@ def _fresh(account_id: str, data: ExecutionData, uids: Sequence[str], *, valuati
                     'limits_ready=%s active_orders=%d', account_id, format_decimal(snapshot.budget),
                     format_decimal_map(snapshot.available_cash), snapshot.limits_ready,
                     len(snapshot.active_orders))
-        if not ready(snapshot, stage='refresh'):
+        if not ready_with_diagnostics(snapshot, stage='refresh'):
             return snapshot, {}
         rules = data.get_trade_rules(account_id, uids)
     except ExecutionDataError as error:
@@ -260,7 +270,8 @@ def _wait_for_settlement(account_id: str, data: ExecutionData, uids: Sequence[st
     """Poll only reads after FILL; never resubmit orders or infer settled money."""
     deadline = monotonic() + SETTLEMENT_TIMEOUT
     snapshot, rules = _fresh(account_id, data, uids)
-    while not ready(snapshot, stage=stage) or not _positions_match(snapshot, ownership):
+    while not ready_with_diagnostics(snapshot, stage=stage) or not _positions_match(
+            snapshot, ownership):
         remaining = deadline - monotonic()
         if remaining <= 0:
             break
@@ -319,7 +330,7 @@ def _execute_plan(account_id: str, plan: OrderPlan, data: ExecutionData,
     validate_plan(plan.strategy)
     for intent in (*plan.sells, *plan.buys):
         validate_intent(intent)
-    if not ready(plan.snapshot, stage='before_sales'):
+    if not ready_with_diagnostics(plan.snapshot, stage='before_sales'):
         outcome = ExecutionOutcome.stopped('before_sales', 'snapshot_not_ready')
         return _execution_result(plan, outcome)
     receipts = pass_receipts.accepted
@@ -337,7 +348,9 @@ def _execute_plan(account_id: str, plan: OrderPlan, data: ExecutionData,
                    if plan.sells else ExecutionOutcome.stopped('before_buys', reason))
         return _execution_result(plan, outcome, log_stage='before_buys')
     money = _fresh_money(plan, ownership, snapshot, rules, receipts)
-    buys = purchase_intents(plan.strategy, snapshot, ownership, plan.marks, rules, money)
+    buys = consume_steps(
+        purchase_intent_steps(plan.strategy, snapshot, ownership, plan.marks, rules, money),
+        reporting.emit_diagnostic)
     submitted = set()
     while buys:
         intent = buys[0]
@@ -351,20 +364,22 @@ def _execute_plan(account_id: str, plan: OrderPlan, data: ExecutionData,
         if len(buys) == 1:
             break
         snapshot, rules = _wait_for_settlement(account_id, data, uids, ownership, 'after_buy')
-        if not ready(snapshot, stage='between_buys') or not _positions_match(snapshot, ownership):
+        if not ready_with_diagnostics(snapshot, stage='between_buys') or not _positions_match(
+                snapshot, ownership):
             return _execution_result(
                 plan, ExecutionOutcome.stopped('after_buy', 'settlement_timeout', receipts),
                 log_stage='between_buys')
         remaining_rules = {uid: rule for uid, rule in rules.items() if uid not in submitted}
-        buys = purchase_intents(
-            plan.strategy, snapshot, ownership, plan.marks, remaining_rules, money)
+        buys = consume_steps(purchase_intent_steps(
+            plan.strategy, snapshot, ownership, plan.marks, remaining_rules, money),
+            reporting.emit_diagnostic)
     return _execution_result(plan, _finished_outcome(plan, ownership, rules, receipts))
 
 
 def _buy_snapshot_blocker(snapshot: ExecutionSnapshot,
                           ownership: dict[tuple[int, ...], dict[str, Decimal]], *,
                           log_stage: str = 'before_buys') -> str | None:
-    if not ready(snapshot, stage=log_stage):
+    if not ready_with_diagnostics(snapshot, stage=log_stage):
         return 'snapshot_not_ready'
     if not _positions_match(snapshot, ownership):
         return 'positions_mismatch'

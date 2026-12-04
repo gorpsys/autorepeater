@@ -6,9 +6,11 @@ from pathlib import Path
 
 import pytest
 
+from autorepeater.diagnostic_facts import AmbiguousOwnership, consume_steps
 from autorepeater.portfolio import TargetPortfolio
 from autorepeater.rebalance_policy import (
-    allocation_drift, component_drift, leaf_decision, allocate_component_budgets,
+    allocate_component_budget_steps, allocation_drift, component_drift, leaf_decision,
+    allocate_component_budgets,
 )
 from autorepeater.strategy_allocation import combine_profiles
 from autorepeater.strategy_data import InstrumentType, PortfolioEntry
@@ -271,7 +273,8 @@ def test_pure_module_import_boundaries():
     tree = ast.parse(path.read_text(encoding='utf-8'))
     imports = [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
     assert set(imports) <= {'collections.abc', 'dataclasses', 'decimal',
-                            'autorepeater.portfolio', 'autorepeater.strategy_data',
+                            'autorepeater.diagnostic_facts', 'autorepeater.portfolio',
+                            'autorepeater.strategy_data',
                             'autorepeater.strategy_plan', 'autorepeater.strategy_allocation'}
     assert not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                    and node.func.id in {'open', 'print'} for node in ast.walk(tree))
@@ -347,11 +350,16 @@ def test_shared_positions_keep_value_and_repeated_occurrences(caplog):
     assert tuple(c.positions[0].quantity for c in result.children) == (D('7.5'), D('2.5'))
     assert tuple(c.previous_budget for c in result.children) == (D(1500), D(1000))
     assert all(c.marks['X'] == 100 for c in result.children)
-    assert 'Ambiguous' in caplog.text and '(3, 0)' in caplog.text and '(3, 1)' in caplog.text
+    facts = []
+    steps = allocate_component_budget_steps(ctx, profiles, (D('.6'), D('.4')), D('.2'))
+    assert consume_steps(steps, facts.append) == result
+    assert facts == [AmbiguousOwnership('X', (
+        ((3, 0), D('.30'), D('7.5')), ((3, 1), D('.100'), D('2.5'))))]
     nested = allocate_component_budgets(result.children[0], (profiles[0],) * 2,
                                         (D('.5'),) * 2, D('.2'))
     assert tuple(c.path for c in nested.children) == ((3, 0, 0), (3, 0, 1))
     assert exact_sum(c.positions[0].quantity for c in nested.children) == D('7.5')
+    assert not caplog.records
 
 
 def test_inconsistent_partition_cannot_escape_allocator(monkeypatch):

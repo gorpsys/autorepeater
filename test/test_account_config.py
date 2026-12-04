@@ -6,7 +6,7 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from autorepeater import account_config, strategies, runner, serverless
+from autorepeater import account_config, reporting, strategies, runner, serverless
 from autorepeater.account_strategy import AccountStrategy, prepare_account_source
 from autorepeater.strategy_contract import PreparationContext
 import main as cli
@@ -220,8 +220,7 @@ def test_unreadable_account_config(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv('ACCOUNT_CONFIG_PATH', str(path))
     with patch('builtins.open', side_effect=PermissionError('cannot read')):
         with pytest.raises(ValueError, match='problematic files') as error:
-            prepare_account_source('00123', create_autospec(
-                PreparationContext, instance=True, spec_set=True))
+            strategies.prepare_strategy('ACCOUNT', '00123', warn=reporting.print_config_warning)
     assert str(path) in str(error.value)
     assert 'cannot read' in caplog.text
 

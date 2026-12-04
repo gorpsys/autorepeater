@@ -1,37 +1,50 @@
 """Ordered composition, pure arithmetic and all-or-nothing target validation."""
 from copy import deepcopy
 from decimal import Decimal
+import logging
 from test.test_strategy_contract import (
     IndependentSource, IndependentStrategy, contract_case, pure_plan_target,
 )
+from types import MethodType
 from unittest.mock import Mock, call, create_autospec, patch
 
 import pytest
 
-from autorepeater import strategies
+from autorepeater import reporting, strategies
+from autorepeater.account_strategy import ACCOUNT_DIAGNOSTICS
 from autorepeater.composite_config import CompositeComponent, CompositeConfig
 from autorepeater.composite_strategy import (
-    CompositeStrategy, PreparedCompositeComponent, PreparedCompositeSource,
-    prepare_composite_source,
+    COMPOSITE_DIAGNOSTICS, CompositeSnapshot, CompositeStrategy,
+    PreparedCompositeComponent, PreparedCompositeSource, prepare_composite_source,
 )
+from autorepeater.diagnostic_facts import AccountSourceHeader, consume_steps
+from autorepeater.logging_config import LOGGER_NAME
 from autorepeater.portfolio import TargetPortfolio, validate_target
 from autorepeater.strategy_contract import (
     AlgorithmDefinition, PreparationContext, PreparedStrategy, Strategy, create_strategy,
+    iter_strategy_plan, iter_strategy_snapshot,
 )
-from autorepeater.strategy_data import DataAccessError, PositionEvent, StrategyData
+from autorepeater.strategy_data import (
+    DataAccessError, InstrumentType, PortfolioEntry, PositionEvent, StrategyData,
+)
 from autorepeater.strategy_plan import (AllocationProfile, StrategyContext, StrategyDecision,
                                         StrategyPlan, TradeMode)
 
 
-def make_composite(children, weights=None, name='root', algorithms=None, sources=None):
+def make_composite(children, weights=None, name='root', algorithms=None, sources=None, *,
+                   diagnostics=None):
+    # pylint: disable=too-many-arguments
     """Create a composition from saved factories without a registry or config I/O."""
     weights = weights or ['0.25'] * len(children)
     algorithms = algorithms or ['LEAF'] * len(children)
     sources = sources or [str(index) for index in range(len(children))]
+    diagnostics = diagnostics if diagnostics is not None else (None,) * len(children)
     prepared = PreparedCompositeSource(name, tuple(
         PreparedCompositeComponent(algorithm, src, Decimal(weight),
-                                   PreparedStrategy(lambda value: value, child, src))
-        for child, weight, algorithm, src in zip(children, weights, algorithms, sources)),
+                                   PreparedStrategy(lambda value: value, child, src,
+                                                    diagnostics=adapter))
+        for child, weight, algorithm, src, adapter in zip(
+            children, weights, algorithms, sources, diagnostics, strict=True)),
             component_drift_limit=Decimal('0.20'))
     return CompositeStrategy(prepared)
 
@@ -53,6 +66,200 @@ def mock_child(target=None):
     return child
 
 
+@pytest.fixture(name='shared_plan_case')
+def fixture_shared_plan_case():
+    """Two virtual owners over one shared destination position."""
+    strategy = make_composite([mock_child(), mock_child()], ['.6', '.4'])
+    snapshot = CompositeSnapshot((object(), object()))
+    position = PortfolioEntry('uid', InstrumentType.SHARE, 'RUB', Decimal(2), Decimal(10), '')
+    context = StrategyContext((), Decimal(100), Decimal(20), False, (position,),
+                              {'uid': Decimal(2)})
+    return strategy, snapshot, context
+
+
+@pytest.mark.parametrize('error_type', [RuntimeError, StopIteration])
+def test_nested_plan_emits_shared_uid_before_late_child_fails(shared_plan_case, error_type, caplog):
+    """Root and inner warnings arrive in order before the custom child fails once."""
+    branch, child_snapshot, context = shared_plan_case
+    late, unreached = mock_child(), mock_child()
+    root = make_composite([branch, late, unreached], ['.5', '.25', '.25'],
+                          diagnostics=(COMPOSITE_DIAGNOSTICS, None, None))
+    snapshot = CompositeSnapshot((child_snapshot, object(), object()))
+    original = error_type('late child error')
+    args = [
+        ('uid', (((0,), Decimal('.5'), Decimal(5)),
+                 ((1,), Decimal('.25'), Decimal('2.5')), ((2,), Decimal('.25'), Decimal('2.5')))),
+        ('uid', (((0, 0), Decimal('.6'), Decimal(3)), ((0, 1), Decimal('.4'), Decimal(2)))),
+    ]
+
+    def fail(current_snapshot, inputs):
+        assert current_snapshot is snapshot.children[1]
+        assert inputs.path == (1,)
+        assert [record.args for record in caplog.records] == args
+        assert [record.levelno for record in caplog.records] == [logging.WARNING] * 2
+        for child in branch.children:
+            child.build_plan.assert_called_once()
+        logging.getLogger(LOGGER_NAME).warning('custom child plan')
+        raise original
+
+    late.build_plan.side_effect = fail
+    with pytest.raises(error_type) as error:
+        consume_steps(iter_strategy_plan(
+            root, snapshot, context, diagnostics=COMPOSITE_DIAGNOSTICS),
+            reporting.emit_diagnostic)
+    assert error.value is original
+    assert caplog.messages[-1] == 'custom child plan'
+    assert len(caplog.records) == 3
+    late.build_plan.assert_called_once()
+    unreached.build_plan.assert_not_called()
+
+
+@pytest.mark.parametrize('replacement', ['class', 'instance', 'other_instance', 'static'])
+def test_plan_public_method_replacement_is_invoked_once(shared_plan_case, replacement, monkeypatch):
+    """A substituted method owns the call and its result without intrinsic facts."""
+    strategy, snapshot, context = shared_plan_case
+    result = object()
+    build = Mock(return_value=result)
+
+    def replacement_plan(self, child_snapshot, inputs):
+        return build(self, child_snapshot, inputs)
+
+    if replacement == 'class':
+        monkeypatch.setattr(CompositeStrategy, 'build_plan', replacement_plan)
+        expected = (strategy, snapshot, context)
+    elif replacement == 'instance':
+        monkeypatch.setattr(strategy, 'build_plan', build)
+        expected = (snapshot, context)
+    elif replacement == 'other_instance':
+        other = CompositeStrategy(strategy.source)
+        monkeypatch.setattr(strategy, 'build_plan', MethodType(replacement_plan, other))
+        expected = (other, snapshot, context)
+    else:
+        monkeypatch.setattr(CompositeStrategy, 'build_plan', staticmethod(build))
+        expected = (snapshot, context)
+    facts = []
+    assert consume_steps(iter_strategy_plan(strategy, snapshot, context), facts.append) is result
+    build.assert_called_once_with(*expected)
+    assert not facts
+    for child in strategy.children:
+        child.build_plan.assert_not_called()
+
+
+def test_plan_adapter_resolves_custom_getattribute_for_public_method_once(shared_plan_case):
+    """A custom descriptor participates only when Python resolves the public method."""
+    strategy, snapshot, context = shared_plan_case
+    accesses = Mock()
+    result = object()
+    build = Mock(return_value=result)
+
+    class PublicAccess:  # pylint: disable=too-few-public-methods
+        """Record each lookup routed through this descriptor."""
+
+        def __get__(self, instance, owner):
+            accesses(instance)
+            return lambda name: object.__getattribute__(instance, name)
+
+    custom = type('CustomAccess', (CompositeStrategy,), {
+        '__getattribute__': PublicAccess(), 'build_plan': staticmethod(build),
+    })(strategy.source)
+    accesses.reset_mock()
+    facts = []
+    assert consume_steps(iter_strategy_plan(custom, snapshot, context), facts.append) is result
+    accesses.assert_called_once_with(custom)
+    build.assert_called_once_with(snapshot, context)
+    assert not facts
+
+
+def test_custom_registration_uses_public_plan(shared_plan_case, caplog, monkeypatch):
+    """A user registration calls the public method, including an override with super."""
+    strategy, snapshot, context = shared_plan_case
+
+    class OverrideComposite(CompositeStrategy):
+        """A user implementation can extend the ordinary plan contract."""
+
+        def build_plan(self, snapshot, context):
+            logging.getLogger(LOGGER_NAME).warning('custom build')
+            return super().build_plan(snapshot, context)
+
+    expected = strategy.build_plan(snapshot, context)
+    monkeypatch.setattr(strategies, 'ALGORITHMS', {})
+    strategies.register_algorithm('CUSTOM', AlgorithmDefinition(
+        lambda _src, _context: strategy.source, OverrideComposite))
+    prepared = strategies.prepare_strategy('CUSTOM', 'root')
+    actual = consume_steps(iter_strategy_plan(
+        create_strategy(prepared), snapshot, context, diagnostics=prepared.diagnostics),
+        reporting.emit_diagnostic)
+    assert actual == expected
+    assert caplog.messages == ['custom build']
+
+
+@pytest.mark.parametrize('error_type', [DataAccessError, StopIteration])
+def test_composite_emits_prior_snapshot_facts_when_custom_child_fails(error_type, caplog):
+    """A late custom failure preserves earlier messages and stops remaining children."""
+    account, data = contract_case('ACCOUNT')
+    custom = mock_child()
+    unreached = mock_child()
+    branch = make_composite([account], diagnostics=(ACCOUNT_DIAGNOSTICS,))
+    strategy = make_composite([branch, custom, unreached],
+                              diagnostics=(COMPOSITE_DIAGNOSTICS, None, None))
+    original = error_type('late child error')
+
+    def fail(port):
+        assert port is data
+        assert caplog.messages == ['src account', 'uid - 6.0 - RUB - 12.0',
+                                   'RUB - 100.0', 'total: 12.000000000']
+        logging.getLogger(LOGGER_NAME).info('custom child load')
+        raise original
+
+    custom.load_snapshot.side_effect = fail
+    expected_type = RuntimeError if error_type is StopIteration else error_type
+    with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+        with pytest.raises(expected_type) as error:
+            consume_steps(iter_strategy_snapshot(
+                strategy, data, diagnostics=COMPOSITE_DIAGNOSTICS), reporting.emit_diagnostic)
+    if error_type is StopIteration:
+        assert str(error.value) == 'generator raised StopIteration'
+        assert error.value.__cause__ is original
+        assert error.value.__context__ is original
+    else:
+        assert error.value is original
+    assert caplog.messages[-1] == 'custom child load'
+    assert caplog.messages.count('custom child load') == 1
+    assert data.mock_calls == [call.get_portfolio('00123')]
+    custom.load_snapshot.assert_called_once_with(data)
+    unreached.load_snapshot.assert_not_called()
+
+
+@pytest.mark.parametrize('with_diagnostics', [False, True])
+def test_composite_child_port_preserves_snapshot_generator_boundary(with_diagnostics):
+    """An inner port failure keeps its original cause through nested compositions."""
+    account, data = contract_case('ACCOUNT')
+    unreached = mock_child()
+    branch = make_composite([account], diagnostics=(ACCOUNT_DIAGNOSTICS,))
+    strategy = make_composite([branch, unreached], diagnostics=(COMPOSITE_DIAGNOSTICS, None))
+    original = StopIteration('child port failed')
+    prior = LookupError('port lookup failed')
+
+    def fail(_account):
+        raise original from prior
+
+    data.get_portfolio.side_effect = fail
+    facts = []
+    with pytest.raises(RuntimeError, match='generator raised StopIteration') as error:
+        if with_diagnostics:
+            consume_steps(iter_strategy_snapshot(
+                strategy, data, diagnostics=COMPOSITE_DIAGNOSTICS), facts.append)
+        else:
+            strategy.load_snapshot(data)
+    assert error.value.__cause__ is original
+    assert error.value.__context__ is original
+    assert original.__cause__ is prior
+    assert original.__context__ is None
+    assert facts == ([AccountSourceHeader()] if with_diagnostics else [])
+    assert data.mock_calls == [call.get_portfolio('00123')]
+    unreached.load_snapshot.assert_not_called()
+
+
 def test_preparer_uses_context_in_order_and_keeps_saved_factories():
     """The source name and each factory are frozen before any constructor runs."""
     children = [mock_child(), mock_child(), mock_child()]
@@ -67,9 +274,9 @@ def test_preparer_uses_context_in_order_and_keeps_saved_factories():
     context = create_autospec(PreparationContext, instance=True, spec_set=True)
     context.prepare.side_effect = prepared_children
     with patch('autorepeater.composite_strategy.select_composite_config',
-               return_value=config) as select:
+               autospec=True, spec_set=True, return_value=config) as select:
         prepared = prepare_composite_source('chosen', context)
-        select.assert_called_once_with('chosen')
+        select.assert_called_once_with('chosen', warn=None)
         assert context.prepare.call_args_list == [
             call(item.algoritm, item.src) for item in config.components]
         assert [item.prepared for item in prepared.components] == prepared_children
@@ -100,9 +307,11 @@ def test_real_preparation_tree_repeats_siblings_without_rereading_at_creation(mo
                 component_drift_limit=Decimal('0.20')),
     }
     with patch('autorepeater.composite_strategy.select_composite_config',
-               side_effect=catalog.__getitem__) as select:
+               autospec=True, spec_set=True,
+               side_effect=lambda name, **_options: catalog[name]) as select:
         prepared = strategies.prepare_strategy('COMPOSITE', 'root')
-        assert select.call_args_list == [call('root'), call('branch'), call('branch')]
+        assert select.call_args_list == [call('root', warn=None), call('branch', warn=None),
+                                         call('branch', warn=None)]
     monkeypatch.setattr(strategies, 'ALGORITHMS', {})
     catalog.clear()
     with patch('builtins.open', side_effect=AssertionError('creation I/O')), \

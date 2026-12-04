@@ -1,20 +1,23 @@
 """Direct offline acceptance of new plans while the old runtime remains active."""
 from dataclasses import replace
 from decimal import Decimal
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
+from autorepeater import reporting
 from autorepeater.account_config import AccountConfig
 from autorepeater.account_strategy import AccountStrategy, PreparedAccountSource
 from autorepeater.composite_strategy import (
-    CompositeSnapshot, CompositeStrategy, PreparedCompositeComponent, PreparedCompositeSource,
+    COMPOSITE_DIAGNOSTICS, CompositeSnapshot, CompositeStrategy,
+    PreparedCompositeComponent, PreparedCompositeSource,
 )
+from autorepeater.diagnostic_facts import AmbiguousOwnership, consume_steps
 from autorepeater.index_config import AllocationDriftRange, IndexConfig, IndexInstrument
 from autorepeater.index_strategy import IndexQuote, IndexStrategy
 from autorepeater.portfolio import TargetPortfolio
 from autorepeater.strategy_allocation import build_marks, recovered_capital
-from autorepeater.strategy_contract import PreparedStrategy
+from autorepeater.strategy_contract import PreparedStrategy, iter_strategy_plan
 from autorepeater.strategy_data import InstrumentType, PortfolioEntry
 from autorepeater.strategy_plan import (
     AllocationProfile, StrategyContext, StrategyDecision, StrategyPlan, TradeMode,
@@ -43,11 +46,14 @@ def leaf(kind='INDEX', reserve='.1', limit='.1', uids=('a',)):
     return IndexStrategy(config), {uid: IndexQuote(uid, D(10), 1) for uid in uids}
 
 
-def composite(children, weights, limit='.2'):
+def composite(children, weights, limit='.2', *, diagnostics=None):
     """Saved factories permit repeated occurrences without registry or file reads."""
+    diagnostics = diagnostics if diagnostics is not None else (None,) * len(children)
     components = tuple(PreparedCompositeComponent(
-        'OPAQUE', str(index), D(weight), PreparedStrategy(lambda item: item, child, 'model'))
-        for index, (child, weight) in enumerate(zip(children, weights)))
+        'OPAQUE', str(index), D(weight),
+        PreparedStrategy(lambda item: item, child, 'model', diagnostics=adapter))
+        for index, (child, weight, adapter) in enumerate(
+            zip(children, weights, diagnostics, strict=True)))
     return CompositeStrategy(PreparedCompositeSource('MODEL', components, D(limit)))
 
 
@@ -187,15 +193,26 @@ def test_index_empty_control_from_real_lot_cut_is_not_main_error():
         strategy.build_plan(snapshot, context(strategy, snapshot, '1'))
 
 
-def test_nested_repeated_children_floor_paths_shared_uid_and_unassigned():
+def test_nested_repeated_children_floor_paths_shared_uid_and_unassigned(caplog):
     """Repeated occurrences keep paths, budgets and intentional cash through nesting."""
     child, child_snapshot = leaf(reserve='.1')
     inner = composite((child, child), ('.6', '.3'))
     inner_snapshot = CompositeSnapshot((child_snapshot, child_snapshot))
-    root = composite((inner, child), ('.8', '.1'))
+    root = composite((inner, child), ('.8', '.1'), diagnostics=(COMPOSITE_DIAGNOSTICS, None))
     snapshot = CompositeSnapshot((inner_snapshot, child_snapshot))
-    inputs = context(root, snapshot, '1000', (entry('unknown', '2'),))
-    plan = root.build_plan(snapshot, inputs)
+    inputs = context(root, snapshot, '1000', (entry('unknown', '2'), entry('a', '8.2')))
+    facts = []
+    with patch('builtins.open', side_effect=AssertionError('build I/O')), \
+            patch('pathlib.Path.open', side_effect=AssertionError('build I/O')), \
+            patch.object(reporting.logger, 'warning', side_effect=AssertionError('build logging')):
+        plan = root.build_plan(snapshot, inputs)
+        assert consume_steps(iter_strategy_plan(
+            root, snapshot, inputs, diagnostics=COMPOSITE_DIAGNOSTICS), facts.append) == plan
+    assert not caplog.records
+    assert facts == [
+        AmbiguousOwnership('a', (((0,), D('.648'), D('7.2')), ((1,), D('.09'), D(1)))),
+        AmbiguousOwnership('a', (((0, 0), D('.54'), D('4.8')), ((0, 1), D('.27'), D('2.4')))),
+    ]
     assert plan.unassigned == {'unknown': D(2)}
     assert plan.children[0].children[0].path == (0, 0)
     assert plan.children[0].children[1].path == (0, 1)

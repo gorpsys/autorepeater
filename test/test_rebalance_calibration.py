@@ -3,22 +3,25 @@ import json
 from dataclasses import replace
 from decimal import Decimal
 from hashlib import sha256
+import logging
 from pathlib import Path
 import runpy
 import sys
 from test.test_fx_funding import NOW, market as fx_snapshot
 from test.test_order_plan import destination, leaf, parent, rules
 from types import SimpleNamespace
-from unittest.mock import create_autospec, patch
+from unittest.mock import call, create_autospec, patch
 
 import pytest
 
 from autorepeater import reporting
 from autorepeater.cash_facts import MoneyAmount
+from autorepeater.composite_strategy import COMPOSITE_DIAGNOSTICS, CompositeStrategy
 from autorepeater.execution import OrderExecutor
 from autorepeater.execution_data import AccountReadiness, ExecutionData
 from autorepeater.execution_market import ExecutionMarket
 from autorepeater.fx_funding import FundingInputs
+from autorepeater.logging_config import LOGGER_NAME
 from autorepeater.portfolio import TargetPortfolio
 from autorepeater.repeater import AutoRepeater
 from autorepeater.strategy_contract import Strategy
@@ -70,18 +73,79 @@ def enable_market(case, fx):
                      clock=lambda: NOW)
 
 
-def compare_passes(case, *, valuation=None, funding=None):
+def compare_passes(case, *, valuation=None, funding=None, check_diagnostics=None):
     """Compare the complete physical plans without sending orders."""
     assert case.engine.sync_accounts('MODEL', valuation=valuation).receipts == ()
     case.output.assert_called_once()
     working, debug = case.output.call_args.args
     assert debug is True
-    replay = calibration.model_plan(case.strategy, case.snapshot, case.model, funding=funding)
+    if check_diagnostics is not None:
+        check_diagnostics()
+    replay = calibration.model_plan(case.strategy, case.snapshot, case.model, funding=funding,
+                                    diagnostics=case.engine.diagnostics)
+    if check_diagnostics is not None:
+        check_diagnostics()
     assert working == replay
     case.market.execute.assert_not_called()
     case.executor.submit_order.assert_not_called()
     case.model.submit_order.assert_not_called()
     return replay
+
+
+def assert_diagnostics(caplog, level, messages):
+    """Check this pass independently and clear the capture for the next pass."""
+    assert caplog.record_tuples == [(LOGGER_NAME, level, message) for message in messages]
+    caplog.clear()
+
+
+@pytest.mark.parametrize('route', ['builtin', 'override', 'metaclass'])
+def test_shared_ownership_warning_matches_working_and_replay(pass_case, caplog, route):
+    """Check shared ownership and each route's output at both planning boundaries."""
+    case = pass_case
+    first, first_snapshot = calibration.model_leaf(('X', 'A'), limit='.99')
+    second, second_snapshot = calibration.model_leaf(('X', 'B'), limit='.99')
+    second.config.instruments[1] = replace(second.config.instruments[1],
+                                           reference_index_capitalization=D(300))
+    composite = calibration.compose((first, second), ('.6', '.4'))
+
+    class CustomComposite(CompositeStrategy):
+        """Keep a user's own diagnostic while extending the public plan method."""
+
+        def build_plan(self, snapshot, context):
+            logging.getLogger(LOGGER_NAME).warning('custom composite build')
+            return super().build_plan(snapshot, context)
+
+    class CustomMeta(type):
+        """Force ordinary lookup of the inherited public planning method."""
+
+    if route == 'override':
+        case.strategy = CustomComposite(composite.source)
+    elif route == 'metaclass':
+        case.strategy = CustomMeta('MetaComposite', (CompositeStrategy,), {})(composite.source)
+    else:
+        case.strategy = composite
+        case.engine.diagnostics = replace(COMPOSITE_DIAGNOSTICS, snapshot_steps=None)
+    case.engine.strategy = case.strategy
+    case.snapshot = calibration.CompositeSnapshot((first_snapshot, second_snapshot))
+    case.strategy.load_snapshot = create_autospec(
+        case.strategy.load_snapshot, spec_set=True, return_value=case.snapshot)
+    holding = calibration.entry('X', D(10), D(10))
+    state = replace(destination({'X': D(10)}, cash='900'), budget=D(1000),
+                    marks={'X': D(10)}, portfolio=PortfolioSnapshot((holding,)))
+    pass_facts(case, state, rules('A', 'B', 'X'))
+
+    expected = {
+        'builtin': [
+            'Ambiguous ownership UID X: (path, coefficient, quantity) '
+            "(((0,), Decimal('0.30'), Decimal('7.5')), "
+            "((1,), Decimal('0.100'), Decimal('2.5')))"],
+        'override': ['custom composite build'],
+        'metaclass': [],
+    }
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        plan = compare_passes(case, check_diagnostics=lambda: assert_diagnostics(
+            caplog, logging.WARNING, expected[route]))
+    assert [child.positions[0].quantity for child in plan.strategy.children] == [D('7.5'), D('2.5')]
 
 
 @pytest.mark.parametrize('damage, message', [
@@ -119,6 +183,34 @@ def test_pass_pair_builds_ten_lots_with_one_hundred_rubles(pass_case):
     pass_facts(pass_case, destination(), rules('X'))
     buy, = compare_passes(pass_case).buys
     assert (buy.uid, buy.side, buy.lots) == ('X', 'BUY', 10)
+
+
+def test_pass_pair_emits_matching_physical_preview(pass_case, caplog):
+    """The working and replay boundaries each report the same preview once."""
+    case = pass_case
+    holdings = {'Y': D(1), 'X': D(11)}
+    positions = tuple(calibration.entry(uid, count, D(1)) for uid, count in holdings.items())
+    state = replace(destination(holdings), portfolio=PortfolioSnapshot(positions))
+    pass_facts(case, state, rules('X', sell=0))
+    case.strategy.allocation_profile.return_value = AllocationProfile(
+        {'X': D('.5'), 'Y': D('.5')}, {'X': D(1), 'Y': D(1)}, D(0))
+    case.strategy.build_plan.side_effect = lambda _, context: replace(
+        leaf(sell=True), positions=context.positions)
+
+    messages = [
+        'Defer SELL residual UID X: physical lot/ownership/own cap',
+        'Defer SELL UID Y: currency or API/BESTPRICE unavailable',
+        'Defer purchases: no funded executable underweight lot',
+    ]
+    with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+        result = compare_passes(case, check_diagnostics=lambda: assert_diagnostics(
+            caplog, logging.INFO, messages))
+
+    assert not result.sells and not result.buys
+    assert result.sell_deltas == {'X': D(1)}
+    assert case.model.mock_calls == [
+        call.get_destination('MODEL'), call.get_trade_rules('MODEL', ['X', 'Y']),
+    ]
 
 
 def test_pass_pair_reads_child_and_destination_uids_with_no_profile_only_reads(pass_case):
@@ -413,7 +505,7 @@ def test_every_builtin_table_boundary_and_historical_limits(inputs):
                and row['boundaries_checked'] for row in rows.values())
 
 
-def test_composite_acceptance_and_ownership_risk():
+def test_composite_acceptance_and_ownership_risk(caplog):
     """Repeat reserve-only shortage never invents sale permission or cash."""
     report = calibration.composite_acceptance()
     assert report['drift_budgets'] == ['60000', '30000']
@@ -428,6 +520,12 @@ def test_composite_acceptance_and_ownership_risk():
     assert report['ownership_history_unknown'] is True
     assert report['shared_component_metric'] == D('.375')
     assert report['shared_child_metrics'][1] == 1
+    attribution = [record for record in caplog.records
+                   if record.msg.startswith('Ambiguous ownership')]
+    assert [record.levelno for record in attribution] == [logging.WARNING] * 2
+    assert [record.args[0] for record in attribution] == ['x', 'x']
+    assert attribution[0].args[1] == (((0,), D('.30'), D('7.5')), ((1,), D('.1'), D('2.5')))
+    assert attribution[1].args[1] != attribution[0].args[1]
 
 
 def test_composite_filled_replay_and_unchanged_second_run():
@@ -499,21 +597,32 @@ def test_cli_module_entrypoint_is_offline(monkeypatch, capsys):
     assert 'no live sandbox' in report['scope']
 
 
-def test_report_and_cli_are_reproducible(inputs, tmp_path, capsys):
+def test_report_and_cli_are_reproducible(inputs, tmp_path, capsys, caplog):
     """Reports omit wall time and record input hashes instead of credentials."""
     first = calibration.make_report(repetitions=1)
     second = calibration.make_report(repetitions=1)
     assert first == second
     assert first['hashes']['test/data/imoex_snapshot.json'] == inputs[0]['capture_sha256']
     root = Path(__file__).resolve().parents[1]
-    for path in ('autorepeater/order_intent.py', 'autorepeater/pass_planning.py'):
+    for path in ('autorepeater/order_intent.py', 'autorepeater/pass_planning.py',
+                 'test/data/rebalance_scenarios.json',
+                 'docs/plans/20261002-imoex-drift-envelopes-table.json'):
         assert first['hashes'][path] == sha256((root / path).read_bytes()).hexdigest()
     output = tmp_path / 'report.json'
+    caplog.set_level(logging.WARNING, logger=LOGGER_NAME)
+    caplog.clear()
     calibration.main(['--repetitions', '1', '--output', str(output)])
     first_json = output.read_bytes()
     assert first_json == capsys.readouterr().out.encode('utf-8')
+    warnings = [(record.name, record.levelname, record.message) for record in caplog.records]
+    assert warnings and all(
+        logger == LOGGER_NAME and level == 'WARNING' and message.startswith('Ambiguous ownership')
+        for logger, level, message in warnings)
+    caplog.clear()
     calibration.main(['--repetitions', '1'])
     assert capsys.readouterr().out.encode('utf-8') == first_json
+    assert [(record.name, record.levelname, record.message)
+            for record in caplog.records] == warnings
     with pytest.raises(SystemExit):
         calibration.main(['--repetitions', '0'])
 

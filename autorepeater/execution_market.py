@@ -5,14 +5,16 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from time import monotonic, sleep
 
+from autorepeater import reporting
 from autorepeater.cash_facts import MoneyAmount, currency_code, order_cash_bound
 from autorepeater.cash_pools import (
     CashPools, CashProceeds, cash_headroom, credit_cash_pools, native_allowance,
     spending_limits, split_cash,
 )
+from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.execution import (
     ExecutionOutcome, _PassReceipts, _buy_snapshot_blocker, _finished_outcome, _fresh,
-    _positions_match, _record_confirmed_receipts, _submit,
+    _positions_match, _record_confirmed_receipts, _submit, ready_with_diagnostics,
 )
 from autorepeater.execution_data import ExecutionData
 from autorepeater.fx import FxSnapshot, select_direct_pair, validate_pair_uids
@@ -22,9 +24,8 @@ from autorepeater.logging_config import logger
 from autorepeater.market_diagnostics import safe_symbol
 from autorepeater.money import format_decimal
 from autorepeater.order_intent import OrderIntent, validate_intent
-from autorepeater.order_plan import OrderPlan, ready, sale_intents, validate_rules
+from autorepeater.order_plan import OrderPlan, sale_preview_steps, validate_rules
 from autorepeater.purchase_plan import funding_candidates
-from autorepeater.reporting import print_fx_snapshot
 from autorepeater.strategy_allocation import proportional_split
 from autorepeater.strategy_plan import ZERO, difference, exact_product, exact_sum, validate_plan
 from autorepeater.valuation import SecurityData, Valuation
@@ -122,7 +123,7 @@ class ExecutionMarket:
         own = {quote.pair.uid: self.fx.get_trade_rules(account_id, quote.pair)
                for quote in quotes.values()} if trading else {}
         validate_rules(own)
-        print_fx_snapshot(fx, stage='execution')
+        reporting.print_fx_snapshot(fx, stage='execution')
         return fx, FundingInputs(native_prices=prices, fx_rules=own)
 
     @staticmethod
@@ -130,7 +131,11 @@ class ExecutionMarket:
         """Conditional zero-cap demands count; a pure no-op needs no currency status/caps."""
         demands = funding_candidates(plan, ownership, snapshot.quantities, marks, own,
                                      spending_limits(plan, ownership, marks))
-        return bool(demands or sale_intents(plan, snapshot, ownership, own, native=True))
+        if demands:
+            return True
+        sells, _ = consume_steps(sale_preview_steps(plan, snapshot, ownership, own, native=True),
+                                 reporting.emit_diagnostic)
+        return bool(sells)
 
     @staticmethod
     def _preflight(plan, fx, own) -> bool:
@@ -164,7 +169,7 @@ class ExecutionMarket:
             for intent in (*plan.sells, *plan.buys, *plan.funding.demands,
                            *(purchase.intent for purchase in plan.funding.purchases)):
                 validate_intent(intent)
-            if not ready(plan.snapshot):
+            if not ready_with_diagnostics(plan.snapshot):
                 return ExecutionOutcome.stopped('before_sales', 'snapshot_not_ready')
             if not plan.sells and not plan.funding.demands:
                 # Valuation freshness remains independent of trading availability.
@@ -220,7 +225,7 @@ class _ExecutionPass:  # pylint: disable=too-many-instance-attributes
             self._fresh()
             money_ready = currency is None or self.snapshot.available_cash.get(
                 currency, ZERO) >= minimum
-            if ready(self.snapshot) and _positions_match(
+            if ready_with_diagnostics(self.snapshot) and _positions_match(
                     self.snapshot, self.ledger.ownership) and money_ready:
                 return True
             if not _positions_match(self.snapshot, self.ledger.ownership):

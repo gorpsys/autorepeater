@@ -264,7 +264,7 @@ def test_cli_overview_uses_only_read_only_calls(monkeypatch, caplog, client, opt
     if explicit:
         prepare.assert_not_called()
     else:
-        prepare.assert_called_once_with('INDEX', 'IMOEX')
+        prepare.assert_called_once_with('INDEX', 'IMOEX', warn=cli.reporting.print_config_warning)
     fx_settings.assert_not_called()
     runner.assert_not_called()
     sdk.assert_called_once_with(token='test-token', target=INVEST_GRPC_API, interceptors=[ANY])

@@ -5,9 +5,14 @@ import json
 import logging
 import sys
 from contextlib import nullcontext
+from dataclasses import fields, is_dataclass
 from decimal import Decimal
+from enum import Enum
+from test.test_execution_diagnostics import fixture_cloud_records
+from test.test_repeater_lifecycle import fixture_clock
 from test.test_strategy_contract import EndOfTestStream, pure_plan_target
 from test.test_strategy_contract import fixture_launch
+from types import TracebackType
 from unittest.mock import ANY, Mock, call, patch
 
 import pytest
@@ -17,15 +22,18 @@ import handler as cloud
 import main as cli
 from autorepeater import account_config, composite_config, index_config, strategies
 from autorepeater import runner as runner_module
-from autorepeater.logging_config import LOGGER_NAME
+from autorepeater import serverless
+from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
+from autorepeater.logging_config import LOGGER_NAME, configure_yc_logging
 from autorepeater.portfolio import TargetPortfolio
 from autorepeater.strategy_contract import AlgorithmDefinition
 from autorepeater.strategy_data import (
     DataAccessError, InstrumentInfo, InstrumentMatch, InstrumentType, MoneyBlocking,
     PositionEvent, PriceQuote,
 )
+from autorepeater.strategy_plan import StrategyContext
 
-__all__ = ['fixture_launch']
+__all__ = ['fixture_clock', 'fixture_cloud_records', 'fixture_launch']
 
 
 @pytest.fixture(name='catalog')
@@ -166,6 +174,237 @@ def test_unified_target_and_debug(execution, debug):
     assert client.orders.post_order.call_args_list == (
         [] if debug else expected_orders(include_buys=False))
     data.position_events.assert_not_called()
+
+
+@pytest.mark.parametrize('custom_child', [False, True])
+def test_loaded_nested_plan_has_no_logging_or_port_effects(catalog, execution, custom_child):
+    """A real loaded tree calculates shared ownership without logging or reading again."""
+    if not custom_child:
+        catalog('ROOT', [('COMPOSITE', 'BRANCH', '0.5'), ('INDEX', 'ONE', '0.25')])
+    _, data, *_ = execution
+    strategy = strategies.create_strategy(strategies.prepare_strategy('COMPOSITE', 'ROOT'))
+    snapshot = strategy.load_snapshot(data)
+    position = data.get_portfolio.return_value.positions[0]
+    data.reset_mock()
+    forbidden_port = AssertionError('a loaded calculation cannot read ports')
+    for mocked in ('get_portfolio', 'find_instruments', 'get_instrument',
+                   'get_last_prices', 'begin_snapshot', 'position_events'):
+        getattr(data, mocked).side_effect = forbidden_port
+    forbidden_log = Mock(side_effect=AssertionError('a loaded calculation cannot log'))
+    with patch.multiple(logging.Logger, log=forbidden_log, debug=forbidden_log,
+                        info=forbidden_log, warning=forbidden_log, error=forbidden_log,
+                        exception=forbidden_log, critical=forbidden_log):
+        profile = strategy.allocation_profile(snapshot)
+        plan = strategy.build_plan(snapshot, StrategyContext(
+            (), Decimal('100'), Decimal('12'), False, (position,), profile.prices))
+    assert plan.positions == (position,)
+    assert sum(child.positions[0].quantity for child in plan.children if child.positions) == (
+        position.quantity)
+    assert set(plan.target.quantities) == ({'uid', 'other'} if custom_child else {'uid'})
+    assert not data.mock_calls
+    forbidden_log.assert_not_called()
+
+
+SOURCE_RECORDS = ('src account', 'uid - 6.0 - RUB - 12.0', 'RUB - 100.0',
+                  'total: 12.000000000')
+INDEX_SELECTED = 'Selected index instrument: ONE uid=uid class_code=TQBR api_trade_available=True'
+SDK_OMITTED_PRICE = invest.GetMaxLotsRequest().price
+
+
+def entrypoint_records(entrypoint, caplog, cloud_records):
+    """Supply the already emitted records while read mocks are still running."""
+    if entrypoint == 'query':
+        return cloud_records
+    return lambda: [{'logger': record.name, 'level': record.levelname,
+                     'message': record.getMessage()}
+                    for record in caplog.records]
+
+
+def trace_launch_reads(data, read_records):
+    """Verify the ACCOUNT output before each next read in the first INDEX child."""
+    original_portfolio = data.get_portfolio.side_effect
+    original_search = data.find_instruments.return_value
+    boundaries = []
+
+    def portfolio(account_id):
+        if account_id == '00123':
+            assert read_records()[-1]['message'] == SOURCE_RECORDS[0]
+            boundaries.append('source')
+        return original_portfolio(account_id)
+
+    def search(ticker):
+        assert ticker == 'ONE'
+        if boundaries[-1:] == ['source']:
+            assert tuple(row['message'] for row in read_records()[-4:]) == SOURCE_RECORDS
+            boundaries.append('index')
+        return original_search
+
+    data.get_portfolio.side_effect = portfolio
+    data.find_instruments.side_effect = search
+    return boundaries
+
+
+def encode_launch_argument(value, sdk_services):
+    """Serialize SDK request values by fields so argument changes remain visible."""
+    if value is sdk_services:
+        encoded = {'fixture': 'sdk_services'}
+    elif isinstance(value, UnaryDeadlineInterceptor):
+        encoded = {'interceptor': type(value).__name__, 'timeout': value.timeout}
+    elif isinstance(value, type) and issubclass(value, BaseException):
+        encoded = {'exception_type': value.__qualname__}
+    elif isinstance(value, BaseException):
+        encoded = {'exception': type(value).__qualname__, 'args': value.args}
+    elif isinstance(value, TracebackType):
+        encoded = {'traceback': True}
+    elif value is SDK_OMITTED_PRICE:
+        encoded = {'sdk_field': 'omitted'}
+    elif is_dataclass(value):
+        encoded = {field.name: getattr(value, field.name) for field in fields(value)}
+    elif isinstance(value, Enum):
+        encoded = value.name
+    else:
+        raise TypeError(f'unexpected launch argument type: {type(value).__name__}')
+    return encoded
+
+
+def write_launch_measurement(path, records, journal, orders, result, error, sdk_services):
+    """Record the complete stream and calls with each request ID mapped to its order."""
+    payload = {
+        'records': records, 'result': result, 'error': error,
+        'calls': [(item[0], item.args, item.kwargs) for item in journal.mock_calls],
+    }
+    encoded = json.dumps(payload, default=lambda value: encode_launch_argument(value, sdk_services),
+                         indent=2, sort_keys=True)
+    ids = [item.kwargs['order_id'] for item in orders]
+    assert len(ids) == len(set(ids))
+    for index, order_id in enumerate(ids, start=1):
+        encoded = encoded.replace(order_id, f'request-{index}')
+    path.write_text(encoded + '\n', encoding='utf-8')
+
+
+def assert_launch_diagnostics(records, entrypoint, passes, fatal):
+    """Pin the sequence and levels reused by cloud and CLI for the actual nested tree."""
+    cloud_levels = entrypoint == 'query'
+    important = 'INFO' if cloud_levels else 'IMPORTANT'
+    warning = 'WARN' if cloud_levels else 'WARNING'
+    expected = list(zip(SOURCE_RECORDS, (important, 'INFO', 'INFO', important)))
+    expected.append((INDEX_SELECTED, 'INFO'))
+    ambiguous = 'Ambiguous ownership UID uid:'
+    if not fatal:
+        expected.extend([(INDEX_SELECTED, 'INFO'), (ambiguous, warning), (ambiguous, warning)])
+    selected = []
+    for row in records:
+        message = row['message']
+        if message.startswith(ambiguous):
+            message = ambiguous
+        if message in (*SOURCE_RECORDS, INDEX_SELECTED, ambiguous):
+            selected.append((message, row['level']))
+            assert row['logger'] == LOGGER_NAME
+    assert selected == expected * passes
+
+
+def assert_cloud_launch_result(records, result, fatal):
+    """Pin the exact machine records and response payload of a single cloud pass."""
+    launch = [row['message'] for row in records if row['message'].startswith('Launch:')]
+    assert launch == ['Launch: algoritm=COMPOSITE src=ROOT dst=dst']
+    outcomes = [row['message'] for row in records if row['message'].startswith('Pass outcome:')]
+    if fatal:
+        assert not outcomes and result is None
+    else:
+        assert result == {
+            'statusCode': 200,
+            'headers': {'Content-Type': 'text/plain', 'X-Execution-Outcome': 'PARTIAL'},
+            'isBase64Encoded': False,
+            'body': 'Success sync, ROOT dst!',
+        }
+        assert outcomes == [
+            'Pass outcome: state=PARTIAL stage=finished reason=remaining_trade_delta '
+            'confirmed_orders=3']
+
+
+def assert_sdk_lifecycle(journal, sdk, adapter, client, expected_error):
+    """Pin client initialization, adaptation and shutdown around the pass calls."""
+    sdk.assert_called_once_with(token='test-token', target=runner_module.INVEST_GRPC_API,
+                                interceptors=[ANY])
+    sdk.return_value.__enter__.assert_called_once_with()
+    adapter.assert_called_once_with(client)
+    assert [item[0] for item in journal.mock_calls[:3]] == ['sdk', 'sdk().__enter__', 'adapter']
+    assert journal.mock_calls[-1][0] == 'sdk().__exit__'
+    exit_client = sdk.return_value.__exit__
+    if expected_error is None:
+        exit_client.assert_called_once_with(None, None, None)
+    else:
+        exit_client.assert_called_once()
+        exc_type, exc, traceback = exit_client.call_args.args
+        assert exc_type is expected_error and isinstance(exc, expected_error)
+        assert isinstance(traceback, TracebackType)
+
+
+@pytest.mark.parametrize('entrypoint', ['cli', 'query'])
+@pytest.mark.parametrize('fatal', [False, True], ids=['success', 'fatal'])
+@pytest.mark.usefixtures('catalog', 'clock')
+def test_nested_launch_diagnostic_parity(
+        entrypoint, fatal, execution, monkeypatch, caplog, cloud_records, tmp_path):
+    """Capture ordered SDK reads, submissions and complete diagnostic records per entry."""
+    client, data, _, _, sdk, adapter = execution
+    journal = Mock()
+    journal.attach_mock(sdk, 'sdk')
+    journal.attach_mock(adapter, 'adapter')
+    journal.attach_mock(data, 'strategy')
+    for name in ('instruments', 'operations', 'orders', 'users', 'market_data'):
+        journal.attach_mock(getattr(client, name), name)
+    monkeypatch.setenv('INVEST_TOKEN', 'test-token')
+    monkeypatch.setenv('DST_ACCOUNT', 'dst')
+    monkeypatch.setenv('ALGORITM', 'UNKNOWN')
+    monkeypatch.setenv('SRC_ACCOUNT', 'MISSING')
+    monkeypatch.setattr(sys, 'argv', [
+        'main.py', '--algoritm', 'COMPOSITE', '-s', 'ROOT', '-d', 'dst'])
+    caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+    read_records = entrypoint_records(entrypoint, caplog, cloud_records)
+    boundaries = trace_launch_reads(data, read_records)
+    if fatal:
+        data.get_last_prices.return_value = [PriceQuote('unexpected', Decimal('2'), None)]
+        data.get_last_prices.side_effect = None
+
+    def invoke():
+        if entrypoint == 'cli':
+            return cli.main()
+        with patch.object(serverless, 'configure_yc_logging', configure_yc_logging):
+            return cloud.handler(
+                {'queryStringParameters': {'algoritm': 'COMPOSITE', 'src': 'ROOT'}}, None)
+
+    streaming = entrypoint == 'cli'
+    result = error = None
+    if fatal:
+        with pytest.raises(ValueError, match=(
+                'unexpected or duplicate index quote UID: unexpected')) as caught:
+            invoke()
+        error = [type(caught.value).__name__, str(caught.value)]
+        data.get_last_prices.assert_called_once_with(['uid'])
+        data.position_events.assert_not_called()
+    elif streaming:
+        with pytest.raises(EndOfTestStream):
+            invoke()
+    else:
+        result = invoke()
+
+    records = read_records()
+    passes = 3 if streaming and not fatal else 1
+    assert boundaries == ['source', 'index'] * passes
+    assert_launch_diagnostics(records, entrypoint, passes, fatal)
+    if not fatal:
+        assert data.get_last_prices.call_args_list == [
+            call(['uid']), call(['uid']), call(['other'])] * passes
+    orders = client.orders.post_order.call_args_list
+    assert orders == ([] if fatal else expected_orders(include_buys=streaming))
+    assert data.position_events.call_args_list == (
+        [call(('00123', 'dst'))] * 2 if streaming and not fatal else [])
+    expected_error = ValueError if fatal else (EndOfTestStream if streaming else None)
+    assert_sdk_lifecycle(journal, sdk, adapter, client, expected_error)
+    if not streaming:
+        assert_cloud_launch_result(records, result, fatal)
+    write_launch_measurement(
+        tmp_path / 'c12-parity.json', records, journal, orders, result, error, client)
 
 
 @pytest.mark.usefixtures('catalog')

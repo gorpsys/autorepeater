@@ -1,11 +1,13 @@
 """Local COMPOSITE schema and exact-name selection, independent of algorithms."""
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 
-from autorepeater import reporting
-from autorepeater.config_catalog import Candidate, discover_candidates, select_candidate
+from autorepeater.config_catalog import (
+    Candidate, discover_candidates, ignore_config_warning, select_candidate,
+)
 from autorepeater.config_json import read_config_document
 
 
@@ -117,6 +119,8 @@ def _discover_candidates() -> list[Candidate[CompositeConfig]]:
         _composite_paths(), read_composite_document, validate_composite_config)
 
 
-def select_composite_config(name: str) -> CompositeConfig:
+def select_composite_config(
+        name: str, *, warn: Callable[[str], None] | None = None) -> CompositeConfig:
     """Select an exact name, warning about foreign errors without substituting them."""
-    return select_candidate(_discover_candidates(), name, reporting.print_config_warning)
+    return select_candidate(_discover_candidates(), name,
+                            warn if warn is not None else ignore_config_warning)

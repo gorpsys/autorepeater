@@ -5,8 +5,9 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from autorepeater import reporting
-from autorepeater.config_catalog import Candidate, discover_candidates, select_candidate
+from autorepeater.config_catalog import (
+    Candidate, discover_candidates, ignore_config_warning, select_candidate,
+)
 from autorepeater.config_json import read_config_document
 from autorepeater.strategy_contract import UnsupportedSourceError
 from autorepeater.cash_facts import currency_code
@@ -250,7 +251,8 @@ def _discover_candidates() -> list[Candidate[IndexConfig]]:
     return discover_candidates(_index_paths(), read_index_document, validate_index_config)
 
 
-def select_index_config(name: str | None = None) -> IndexConfig:
+def select_index_config(name: str | None = None, *,
+                        warn: Callable[[str], None] | None = None) -> IndexConfig:
     """Select one exact JSON name; isolate foreign errors and read each file once."""
     candidates = _discover_candidates()
     if name is None:
@@ -260,7 +262,7 @@ def select_index_config(name: str | None = None) -> IndexConfig:
             raise UnsupportedSourceError(
                 '--src must name a configured index strategy') from candidates[0].cause
         return candidates[0].config
-    return select_candidate(candidates, name, reporting.print_index_config_warning)
+    return select_candidate(candidates, name, warn if warn is not None else ignore_config_warning)
 
 
 def load_index_configs() -> dict[str, IndexConfig]:

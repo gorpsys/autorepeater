@@ -9,19 +9,20 @@ from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import ANY, Mock, call, create_autospec, patch
 
 import pytest
 
-from autorepeater import strategy_contract
+from autorepeater import strategies, strategy_contract
 from autorepeater.index_config import AllocationDriftRange
-from autorepeater.account_strategy import AccountStrategy
+from autorepeater.account_strategy import ACCOUNT_DIAGNOSTICS, AccountStrategy
 from autorepeater.account_strategy import PreparedAccountSource
 from autorepeater.account_config import AccountConfig
 from autorepeater.composite_strategy import (
     CompositeStrategy, PreparedCompositeComponent, PreparedCompositeSource,
 )
+from autorepeater.diagnostic_facts import AccountSourceHeader, IndexCandidate, consume_steps
 from autorepeater.index_config import IndexConfig, IndexInstrument
 from autorepeater.index_strategy import IndexStrategy
 from autorepeater.logging_config import LOGGER_NAME
@@ -32,7 +33,7 @@ from autorepeater.strategy_plan import (
 )
 from autorepeater.strategy_contract import (
     AlgorithmDefinition, PreparationContext, PreparedStrategy, Strategy, create_strategy,
-    validate_strategy,
+    iter_strategy_snapshot, validate_strategy,
 )
 from autorepeater.strategy_data import (
     DataAccessError, InstrumentInfo, InstrumentMatch, InstrumentType, MoneyBlocking,
@@ -240,11 +241,210 @@ def test_reserve_is_private_to_strategy(case):
     assert data.mock_calls == []
 
 
-def test_snapshots_and_pure_targets_use_only_own_data(case):
+def test_snapshot_routes_preserve_opaque_results(case):
+    """Collecting diagnostics does not change the contents or number of reads."""
+    algorithm, strategy, data = case
+    plain = strategy.load_snapshot(data)
+    plain_calls = data.mock_calls.copy()
+    data.reset_mock()
+    facts = []
+    definition = strategies.ALGORITHMS.get(algorithm)
+    diagnostics = definition.diagnostics if definition is not None else None
+    assert consume_steps(iter_strategy_snapshot(
+        strategy, data, diagnostics=diagnostics), facts.append) == plain
+    assert data.mock_calls == plain_calls
+    assert [type(fact).__name__ for fact in facts] == {
+        'ACCOUNT': ['AccountSourceHeader', 'AccountSourcePosition',
+                    'AccountSourcePosition', 'AccountSourceTotal'],
+        'INDEX': ['IndexCandidate'],
+        'INDEPENDENT': [],
+        'COMPOSITE': [],
+    }[algorithm]
+
+
+def test_registered_diagnostics_depend_on_definition_not_strategy_type(monkeypatch):
+    """The same factory emits facts only through the registration that opted in."""
+    original, data = contract_case('INDEX')
+    registered = strategies.ALGORITHMS['INDEX']
+    prepare = create_autospec(registered.prepare_source, spec_set=True,
+                              return_value=original.config)
+    monkeypatch.setitem(strategies.ALGORITHMS, 'INDEX', AlgorithmDefinition(
+        prepare, registered.create, diagnostics=registered.diagnostics))
+    monkeypatch.setitem(strategies.ALGORITHMS, 'CUSTOM', AlgorithmDefinition(
+        prepare, registered.create))
+    builtin = strategies.prepare_strategy('INDEX', 'ONE')
+    custom = strategies.prepare_strategy('CUSTOM', 'ONE')
+    monkeypatch.delitem(strategies.ALGORITHMS, 'INDEX')
+
+    facts = []
+    builtin_result = consume_steps(iter_strategy_snapshot(
+        create_strategy(builtin), data, diagnostics=builtin.diagnostics), facts.append)
+    assert facts == [IndexCandidate('ONE', 'uid', 'TQBR', selected=True)]
+    facts.clear()
+    custom_result = consume_steps(iter_strategy_snapshot(
+        create_strategy(custom), data, diagnostics=custom.diagnostics), facts.append)
+    assert custom_result == builtin_result
+    assert not facts
+
+
+@pytest.mark.parametrize('replacement', ['class', 'instance', 'other_instance', 'static'])
+def test_public_method_replacement_is_invoked_once(replacement, monkeypatch):
+    """The ordinary method resolution determines the result of a replacement."""
+    strategy, data = contract_case('INDEX')
+    result = object()
+    load = Mock(return_value=result)
+
+    def replacement_load(self, port):
+        return load(self, port)
+
+    if replacement == 'class':
+        monkeypatch.setattr(IndexStrategy, 'load_snapshot', replacement_load)
+        expected = (strategy, data)
+    elif replacement == 'instance':
+        monkeypatch.setattr(strategy, 'load_snapshot', load)
+        expected = (data,)
+    elif replacement == 'other_instance':
+        other, _ = contract_case('INDEX')
+        monkeypatch.setattr(strategy, 'load_snapshot', MethodType(replacement_load, other))
+        expected = (other, data)
+    else:
+        monkeypatch.setattr(IndexStrategy, 'load_snapshot', staticmethod(load))
+        expected = (data,)
+    facts = []
+    assert consume_steps(iter_strategy_snapshot(strategy, data), facts.append) is result
+    load.assert_called_once_with(*expected)
+    assert not facts
+    assert not data.mock_calls
+
+
+def test_custom_getattribute_descriptor_runs_only_for_the_public_method():
+    """Static dispatch leaves the access descriptor to ordinary method resolution."""
+    accesses = []
+    result = object()
+    load = Mock(return_value=result)
+
+    class PublicAccess:  # pylint: disable=too-few-public-methods
+        """Track when the overridden attribute protocol is invoked."""
+
+        def __get__(self, instance, owner):
+            accesses.append(instance)
+            return lambda name: object.__getattribute__(instance, name)
+
+    custom = type('CustomAccess', (IndexStrategy,), {
+        '__getattribute__': PublicAccess(), 'load_snapshot': staticmethod(load),
+    })
+    base, data = contract_case('INDEX')
+    strategy = custom(base.config)
+    facts = []
+    assert consume_steps(iter_strategy_snapshot(strategy, data), facts.append) is result
+    assert accesses == [strategy]
+    load.assert_called_once_with(data)
+    assert not facts
+
+
+class StopWithHostileContext(StopIteration):
+    """Fail if ordinary attribute access tries to read or replace the context."""
+
+    @property
+    def __context__(self):
+        raise AssertionError('context read through override')
+
+    @__context__.setter
+    def __context__(self, value):
+        raise AssertionError('context write through override')
+
+
+@pytest.mark.parametrize('error_type', [StopIteration, StopWithHostileContext])
+@pytest.mark.parametrize('route', ['direct', 'account', 'index', 'custom'])
+def test_snapshot_stop_preserves_identity_context_and_cause(error_type, route, monkeypatch):
+    """An outer exception handler cannot replace the port or user error's chain."""
+    error = error_type('unexpected StopIteration')
+    context = LookupError('inner handler')
+    cause = ValueError('explicit cause')
+    outer = RuntimeError('outer handler')
+    calls = []
+
+    def fail(*args):
+        calls.append(args)
+        try:
+            raise context
+        except LookupError:
+            raise error from cause
+
+    strategy, data = contract_case('INDEX' if route == 'index' else 'ACCOUNT')
+    if route == 'index':
+        data.get_instrument.side_effect = fail
+    elif route == 'custom':
+        monkeypatch.setattr(strategy, 'load_snapshot', fail)
+    else:
+        data.get_portfolio.side_effect = fail
+    facts = []
+    with pytest.raises(error_type) as raised:
+        try:
+            raise outer
+        except RuntimeError:
+            if route == 'direct':
+                strategy.load_snapshot(data)
+            else:
+                definition = strategies.ALGORITHMS.get(route.upper())
+                diagnostics = definition.diagnostics if definition is not None else None
+                consume_steps(iter_strategy_snapshot(
+                    strategy, data, diagnostics=diagnostics), facts.append)
+    assert raised.value is error
+    # pylint: disable=unnecessary-dunder-call
+    assert BaseException.__context__.__get__(error) is context
+    assert BaseException.__cause__.__get__(error) is cause
+    assert calls == [{
+        'direct': ('00123',), 'account': ('00123',), 'index': ('uid',), 'custom': (data,),
+    }[route]]
+    assert facts == ([AccountSourceHeader()] if route == 'account' else [])
+    data.get_last_prices.assert_not_called()
+
+
+def test_consumer_stop_from_emitter_does_not_advance_snapshot():
+    """An emitter stopping is a failure and leaves the next port read untouched."""
+    strategy, data = contract_case('ACCOUNT')
+    error = StopIteration('emitter failed')
+    emitter = Mock(side_effect=error)
+    with pytest.raises(StopIteration) as raised:
+        consume_steps(iter_strategy_snapshot(
+            strategy, data, diagnostics=ACCOUNT_DIAGNOSTICS), emitter)
+    assert raised.value is error
+    emitter.assert_called_once_with(AccountSourceHeader())
+    assert not data.mock_calls
+
+
+def test_snapshot_preserves_error_with_readonly_traceback():
+    """An ordinary exception reaches the caller without a traceback assignment."""
+
+    class ReadonlyTracebackError(ValueError):
+        """Reject a context manager's attempt to reassign the exception traceback."""
+
+        def __setattr__(self, name, value):
+            if name == '__traceback__':
+                raise AssertionError('traceback was reassigned')
+            super().__setattr__(name, value)
+
+    strategy, data = contract_case('ACCOUNT')
+    error = ReadonlyTracebackError('port error')
+    data.get_portfolio.side_effect = error
+    facts = []
+
+    with pytest.raises(ReadonlyTracebackError) as raised:
+        consume_steps(iter_strategy_snapshot(
+            strategy, data, diagnostics=ACCOUNT_DIAGNOSTICS), facts.append)
+    assert raised.value is error
+    assert facts == [AccountSourceHeader()]
+    assert data.mock_calls == [call.get_portfolio('00123')]
+
+
+def test_snapshots_and_pure_targets_use_only_own_data(case, caplog):
     """Snapshots are fresh and opaque; target construction does not read the port."""
     algoritm, strategy, data = case
-    snapshot = strategy.load_snapshot(data)
-    next_snapshot = strategy.load_snapshot(data)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER_NAME):
+        snapshot = strategy.load_snapshot(data)
+        next_snapshot = strategy.load_snapshot(data)
+    assert not caplog.records
     assert snapshot is not next_snapshot
     assert_own_values(snapshot)
     expected_reads = {
@@ -330,7 +530,7 @@ def fixture_launch(monkeypatch):
     """Use the actual engine with autospec SDK execution and a separate own data port."""
     from t_tech import invest
     from t_tech.invest import services
-    from autorepeater import runner as runner_module, strategies
+    from autorepeater import runner as runner_module
 
     client = Mock(spec_set=['instruments', 'operations', 'orders', 'users', 'market_data'])
     for name, service in [('instruments', services.InstrumentsService),
@@ -363,8 +563,9 @@ def fixture_launch(monkeypatch):
     prepare = Mock(wraps=IndependentStrategy.prepare_source)
     create = Mock(wraps=IndependentStrategy)
     strategies.register_algorithm('INDEPENDENT', AlgorithmDefinition(prepare, create))
-    with patch.object(runner_module, 'Client', autospec=True) as sdk_client, \
-            patch.object(runner_module, 'TInvestStrategyData', return_value=data) as adapter, \
+    with patch.object(runner_module, 'Client', autospec=True, spec_set=True) as sdk_client, \
+            patch.object(runner_module, 'TInvestStrategyData', autospec=True, spec_set=True,
+                         return_value=data) as adapter, \
             patch('autorepeater.serverless.configure_yc_logging'):
         sdk_client.return_value.__enter__.return_value = client
         yield client, data, prepare, create, sdk_client, adapter
@@ -433,7 +634,7 @@ def configure_filled_sdk(client):
 @pytest.mark.parametrize('entrypoint', ['run_sync', 'run', 'cli', 'query', 'environment'])
 def test_independent_algorithm_launches(entrypoint, invalid_config, launch, monkeypatch, tmp_path):
     """An independently registered algorithm uses every real launch path despite INDEX errors."""
-    from autorepeater import runner as runner_module, strategies
+    from autorepeater import runner as runner_module
     import handler as cloud
     import main as cli
 
@@ -512,7 +713,7 @@ def assert_launch_execution(launch, streaming):
 @pytest.mark.parametrize('level', [logging.INFO, logging.DEBUG])
 def test_runner_display_and_diagnostics_keep_sdk_calls_and_intents(mode, level, launch, caplog):
     """Actual Runner/engine trades without displaying other accounts."""
-    from autorepeater import runner as runner_module, strategies
+    from autorepeater import runner as runner_module
 
     client = launch[0]
     destination = client.operations.get_portfolio.return_value

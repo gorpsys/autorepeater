@@ -20,7 +20,12 @@ NEUTRAL = {'constants', 'money', 'portfolio', 'reporting', 'logging_config',
            'strategy_budget', 'composite_config', 'config_catalog',
            'strategy_plan', 'strategy_allocation', 'rebalance_policy',
            'execution_data', 'execution', 'order_intent', 'order_plan', 'pass_planning',
-           'purchase_plan', 'cash_pools'}
+           'purchase_plan', 'cash_pools', 'diagnostic_facts'}
+C12_PURE = {
+    'account_config', 'index_config', 'composite_config', 'config_catalog', 'strategies',
+    'strategy_contract', 'account_strategy', 'index_strategy', 'composite_strategy',
+    'strategy_allocation', 'rebalance_policy', 'order_plan', 'purchase_plan', 'diagnostic_facts',
+}
 ADAPTERS = {'autorepeater.' + name for name in (
     'tinvest_strategy_data', 'tinvest_execution_data', 'tinvest_fx_data',
     'tinvest_security_data', 'order_execution', 'tinvest_requests',
@@ -59,6 +64,9 @@ def forbidden_modules(module):
     elif name == 'tinvest_values':
         forbidden = {'t_tech', 'grpc'}
 
+    if name in C12_PURE:
+        forbidden |= {'logging', 'autorepeater.reporting', 'autorepeater.logging_config',
+                      't_tech', 'grpc'}
     return forbidden
 
 
@@ -84,6 +92,11 @@ def forbidden_imports(source, module):
         for dependency in import_dependencies(node, module):
             if any(dependency == banned or dependency.startswith(banned + '.')
                    for banned in forbidden):
+                violations.append((node.lineno, dependency))
+            elif module == 'autorepeater.diagnostic_facts' and not (
+                    dependency.split('.')[0] in sys.stdlib_module_names or
+                    dependency == 'autorepeater.strategy_data' and isinstance(node, ast.ImportFrom)
+                    and all(alias.name == 'PortfolioEntry' for alias in node.names)):
                 violations.append((node.lineno, dependency))
     return sorted(violations)
 
@@ -272,15 +285,12 @@ def test_financial_models_are_neutral(module, dependency):
     ('composite_config', 'from .config_catalog import discover_candidates, select_candidate'),
     ('account_strategy', 'import decimal'),
     ('index_strategy', 'from .strategy_data import InstrumentType'),
-    ('index_strategy', 'from . import reporting'),
-    ('account_strategy', 'from autorepeater import reporting as output'),
     ('account_strategy', 'from autorepeater.portfolio import TargetPortfolio'),
     ('account_strategy', 'from .triggers import check_triggers'),
     ('index_strategy', 'from .index_config import select_index_config'),
     ('account_strategy', 'from .account_config import load_account_config'),
     ('account_config', 'from decimal import Decimal'),
     ('composite_config', 'from decimal import Decimal'),
-    ('composite_config', 'from .reporting import print_config_warning'),
     ('strategy_budget', 'from decimal import Decimal'),
     ('account_strategy', 'from .strategy_budget import available_budget'),
     ('index_strategy', 'from .strategy_budget import available_budget'),
@@ -444,7 +454,29 @@ def test_checker_reports_each_import_and_line():
     source = ('import decimal, grpc as transport\n'
               'from . import reporting, runner as launch\n')
     assert forbidden_imports(source, 'autorepeater.account_strategy') == [
-        (1, 'grpc'), (2, 'autorepeater.runner')]
+        (1, 'grpc'), (2, 'autorepeater.reporting'), (2, 'autorepeater.runner')]
+
+
+@pytest.mark.parametrize('module', sorted(C12_PURE))
+def test_calculation_modules_cannot_import_diagnostics_or_sdk(module):
+    """Check the focused calculation boundary independently of the rest of the package."""
+    source = ('import logging\nfrom . import reporting\n'
+              'from autorepeater.logging_config import logger\nimport t_tech.invest\nimport grpc')
+    assert forbidden_imports(source, f'autorepeater.{module}') == [
+        (1, 'logging'), (2, 'autorepeater.reporting'), (3, 'autorepeater.logging_config'),
+        (4, 't_tech.invest'), (5, 'grpc'),
+    ]
+
+
+def test_diagnostic_facts_accept_only_standard_library_and_portfolio_entry():
+    """A fact may reference the position DTO without gaining access to other ports."""
+    source = ('from dataclasses import dataclass\nfrom .strategy_data import PortfolioEntry\n'
+              'from .strategy_data import StrategyData\nimport autorepeater.strategy_data\n'
+              'from . import portfolio\nimport pytest')
+    assert forbidden_imports(source, 'autorepeater.diagnostic_facts') == [
+        (3, 'autorepeater.strategy_data'), (4, 'autorepeater.strategy_data'),
+        (5, 'autorepeater.portfolio'), (6, 'pytest'),
+    ]
 
 
 def test_production_import_boundaries():

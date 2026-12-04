@@ -1,11 +1,12 @@
 """Pure financial permissions and budgets, isolated from the working runtime."""
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 
+from autorepeater.diagnostic_facts import AmbiguousOwnership, consume_steps, preserve_step_stop
 from autorepeater.portfolio import TargetPortfolio, validate_target
 from autorepeater.strategy_allocation import (
-    PositionAttribution, attribute_positions, component_weights,
+    PositionAttribution, attribute_position_steps, component_weights,
     proportional_split, recovered_capital,
 )
 from autorepeater.strategy_plan import (
@@ -157,26 +158,35 @@ def _child_contexts(context: StrategyContext, attributed: PositionAttribution,
 def allocate_component_budgets(context: StrategyContext, profiles: tuple[AllocationProfile, ...],
                                weights: tuple[Decimal, ...], limit: Decimal) -> ComponentAllocation:
     """Attribute holdings, restore capital and propagate only justified reductions."""
-    validate_context(context)
-    _limit(limit)
-    weights = component_weights(profiles, weights)
-    attributed = attribute_positions(context.positions, profiles, weights,
-                                     context.marks, context.path)
-    capitals = tuple(recovered_capital(positions, profile, context.marks)
-                     for positions, profile in zip(attributed.children, profiles))
-    metric = component_drift(capitals, weights)
-    above_limit = metric is not None and metric > limit
-    budgets, pool, reason = _budgets(context.budget, weights, capitals, above_limit)
-    capital_shortfall = _capital_shortfall(pool, capitals, profiles)
-    force = context.budget_reduction_requires_rebalance or above_limit or capital_shortfall
-    children = _child_contexts(context, attributed, capitals, budgets, force)
-    if exact_sum(budgets) != pool:
-        raise ValueError('component budgets must conserve the child pool')
-    if context.budget_reduction_requires_rebalance or capital_shortfall:
-        reason = 'capital_reduction'
-    elif reason == 'pool_reduction':
-        reason = 'reserve_shortfall'
-    mode = TradeMode.REBALANCE if force else TradeMode.BUY_ONLY
-    return ComponentAllocation(children, StrategyDecision(mode, above_limit, reason, metric, limit),
-                               attributed.unassigned,
-                               exact_sum((context.budget, pool.copy_negate())))
+    return consume_steps(allocate_component_budget_steps(context, profiles, weights, limit))
+
+
+def allocate_component_budget_steps(
+        context: StrategyContext, profiles: tuple[AllocationProfile, ...],
+        weights: tuple[Decimal, ...], limit: Decimal
+        ) -> Generator[AmbiguousOwnership, None, ComponentAllocation]:
+    """Yield attribution facts before distributing the available component budget."""
+    with preserve_step_stop():
+        validate_context(context)
+        _limit(limit)
+        weights = component_weights(profiles, weights)
+        attributed = yield from attribute_position_steps(
+            context.positions, profiles, weights, context.marks, context.path)
+        capitals = tuple(recovered_capital(positions, profile, context.marks)
+                         for positions, profile in zip(attributed.children, profiles))
+        metric = component_drift(capitals, weights)
+        above_limit = metric is not None and metric > limit
+        budgets, pool, reason = _budgets(context.budget, weights, capitals, above_limit)
+        capital_shortfall = _capital_shortfall(pool, capitals, profiles)
+        force = context.budget_reduction_requires_rebalance or above_limit or capital_shortfall
+        children = _child_contexts(context, attributed, capitals, budgets, force)
+        if exact_sum(budgets) != pool:
+            raise ValueError('component budgets must conserve the child pool')
+        if context.budget_reduction_requires_rebalance or capital_shortfall:
+            reason = 'capital_reduction'
+        elif reason == 'pool_reduction':
+            reason = 'reserve_shortfall'
+        mode = TradeMode.REBALANCE if force else TradeMode.BUY_ONLY
+        return ComponentAllocation(
+            children, StrategyDecision(mode, above_limit, reason, metric, limit),
+            attributed.unassigned, exact_sum((context.budget, pool.copy_negate())))

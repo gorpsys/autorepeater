@@ -18,7 +18,8 @@ from t_tech.invest import RequestError, schemas as sdk
 
 import handler as cloud
 from autorepeater import execution as execution_module
-from autorepeater import grpc_deadline, repeater, runner, serverless, tinvest_requests
+from autorepeater import grpc_deadline, order_plan, repeater, reporting, runner, serverless
+from autorepeater import tinvest_requests
 from autorepeater.cash_facts import SecurityQuote, SecurityQuoteUnit
 from autorepeater.execution import ExecutionReceipt, OrderExecutionError, OrderExecutor
 from autorepeater.execution_data import (
@@ -26,7 +27,7 @@ from autorepeater.execution_data import (
 )
 from autorepeater.execution_market import ExecutionMarket
 from autorepeater.portfolio import TargetPortfolio
-from autorepeater.strategy_contract import Strategy
+from autorepeater.strategy_contract import PreparedStrategy, Strategy
 from autorepeater.strategy_data import (
     DataAccessError, PortfolioSnapshot, PositionEvent, StrategyData,
 )
@@ -119,6 +120,42 @@ def test_ready_immediately_reads_destination_before_source(case, clock):
         call.strategy.allocation_profile(case.strategy.load_snapshot.return_value),
         call.strategy.build_plan(case.strategy.load_snapshot.return_value, context),
         call.execution.get_trade_rules('dst', ['X']),
+    ]
+    assert not case.executor.mock_calls
+
+
+def test_working_sell_deferral_precedes_later_sale_failure(case, clock, caplog, monkeypatch):
+    """The real pass emits A's deferral before evaluating B's permitted sale."""
+    holdings = {'B': D(2), 'A': D(1)}
+    positions = tuple(position(uid, quantity=str(quantity), price='1')
+                      for uid, quantity in holdings.items())
+    case.execution.get_destination.return_value = replace(
+        destination(holdings), portfolio=PortfolioSnapshot(positions))
+    case.execution.get_trade_rules.return_value = rules('B')
+    case.strategy.allocation_profile.return_value = AllocationProfile(
+        {'A': D('.5'), 'B': D('.5')}, {'A': D(1), 'B': D(1)}, D(0))
+    case.strategy.build_plan.side_effect = lambda _, context: replace(
+        leaf(target={'B': D(1)}, sell=True), positions=context.positions)
+    case.engine.set_debug(False)
+    failure = ValueError('B sale calculation failed')
+    diagnosis = 'Defer SELL UID A: currency or API/BESTPRICE unavailable'
+
+    def fail(_strategy, ownership, uid):
+        assert uid == 'B'
+        assert ownership == {(): holdings}
+        assert caplog.messages.count(diagnosis) == 1
+        raise failure
+
+    monkeypatch.setattr(order_plan, '_sale_capacities', fail)
+    with caplog.at_level('INFO', logger='tinkoffBot'), pytest.raises(ValueError) as caught:
+        case.engine.sync_accounts('dst')
+
+    assert caught.value is failure
+    assert caplog.messages.count(diagnosis) == 1
+    assert not clock.sleeps
+    assert case.execution.mock_calls == [
+        call.get_readiness('dst', timeout=30.0), call.get_destination('dst'),
+        call.get_trade_rules('dst', ['A', 'B']),
     ]
     assert not case.executor.mock_calls
 
@@ -265,7 +302,13 @@ def test_reused_error_during_preparation_clears_previous_fills(case, stage, erro
     error = error_type('offline failure')
     case.engine.set_debug(False)
     case.executor.submit_order.side_effect = [filled, error]
-    with patch.object(repeater, 'build_prepared_order_plan', autospec=True, return_value=plan):
+
+    def prepared_steps():
+        yield from ()
+        return plan
+
+    with patch.object(repeater, 'build_prepared_order_plan_steps', autospec=True,
+                      return_value=prepared_steps()):
         with pytest.raises(error_type) as caught:
             case.engine.sync_accounts('dst')
     assert caught.value is error
@@ -600,7 +643,7 @@ def test_finite_entrypoints_propagate_readiness_failures(case, clock, entrypoint
         error = ExecutionDataError('readiness read deadline expired')
         error.__cause__ = TimeoutError('read deadline expired')
         case.execution.get_readiness.side_effect = error
-    prepared = object()
+    prepared = PreparedStrategy(lambda value: value, case.strategy, 'synthetic')
     with patch.object(runner.Runner, '_create_client', autospec=True, spec_set=True), \
             patch.object(runner.Runner, '_create_repeater', autospec=True, spec_set=True,
                          return_value=case.engine), \
@@ -632,7 +675,7 @@ def test_finite_entrypoints_finish_one_real_pass_without_subscribing(
     case.execution.get_readiness.side_effect = [BLOCKED, READY]
     case.executor.submit_order.return_value = ExecutionReceipt(
         'X', 'BUY', 'broker-X', 'FILL', 10, 10, {})
-    prepared = SimpleNamespace(source_display='BALANCED')
+    prepared = PreparedStrategy(lambda value: value, case.strategy, 'BALANCED')
     with patch.object(runner.Runner, '_create_client', autospec=True, spec_set=True), \
             patch.object(runner.Runner, '_create_repeater', autospec=True, spec_set=True,
                          return_value=case.engine), \
@@ -649,7 +692,8 @@ def test_finite_entrypoints_finish_one_real_pass_without_subscribing(
             result = cloud.handler({'queryStringParameters': {
                 'dst': 'dst', 'token': 'synthetic'}}, None)
             assert result['statusCode'] == 200
-            prepare.assert_called_once_with('COMPOSITE', 'BALANCED')
+            prepare.assert_called_once_with('COMPOSITE', 'BALANCED',
+                                            warn=reporting.print_config_warning)
     assert clock.sleeps == [5]
     assert case.execution.get_readiness.call_args_list == [
         call('dst', timeout=30), call('dst', timeout=25)]

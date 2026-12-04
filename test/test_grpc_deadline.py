@@ -1,7 +1,8 @@
 """The real sync gRPC interceptor bounds unary calls before their first attempt."""
 from collections import namedtuple
 from contextvars import Context, copy_context
-from unittest.mock import Mock
+from test.test_strategy_contract import contract_case
+from unittest.mock import Mock, create_autospec
 from types import SimpleNamespace
 
 import grpc
@@ -82,12 +83,11 @@ def test_calibrator_installs_same_sync_deadline(monkeypatch, sandbox):
     args = SimpleNamespace(src='test', sandbox=sandbox, gross_values=[], budgets=[],
                            thresholds=[], output=None)
     monkeypatch.setattr(calibration, 'parse_args', Mock(return_value=(Mock(), args)))
-    monkeypatch.setattr(calibration, 'select_index_config',
-                        Mock(return_value=SimpleNamespace(reserve=0)))
-    strategy = Mock()
-    strategy.load_snapshot.return_value = {}
-    monkeypatch.setattr(calibration, 'IndexStrategy', Mock(return_value=strategy))
-    monkeypatch.setattr(calibration, 'asdict', Mock(return_value={}))
+    strategy, data = contract_case('INDEX')
+    monkeypatch.setattr(calibration, 'select_index_config', create_autospec(
+        calibration.select_index_config, spec_set=True, return_value=strategy.config))
+    monkeypatch.setattr(calibration, 'TInvestStrategyData', create_autospec(
+        calibration.TInvestStrategyData, spec_set=True, return_value=data))
     monkeypatch.setattr(calibration.reporting, 'print_index_calibration', Mock())
     calibration.main([])
     interceptor, = constructor.call_args.kwargs['interceptors']

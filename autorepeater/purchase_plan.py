@@ -1,8 +1,9 @@
 """SDK-free greedy monetary underweight reduction with equivalent batching."""
+from collections.abc import Generator
 from decimal import Decimal, ROUND_FLOOR, localcontext
 
-from autorepeater import reporting
 from autorepeater.cash_pools import cash_bound
+from autorepeater.diagnostic_facts import PurchaseDeferred, preserve_step_stop
 from autorepeater.execution_data import ExecutionSnapshot, TradeRules
 from autorepeater.order_intent import OrderIntent, take_pieces, validate_intent
 from autorepeater.strategy_plan import (
@@ -129,13 +130,15 @@ def calculate_purchase_intents(strategy: StrategyPlan, snapshot: ExecutionSnapsh
     return tuple(result)
 
 
-def purchase_intents(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
-                     ownership: dict[tuple[int, ...], dict[str, Decimal]],
-                     marks: dict[str, Decimal], rules: dict[str, TradeRules],
-                     money: dict[tuple[int, ...], Decimal]) -> tuple[OrderIntent, ...]:
+def purchase_intent_steps(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
+                          ownership: dict[tuple[int, ...], dict[str, Decimal]],
+                          marks: dict[str, Decimal], rules: dict[str, TradeRules],
+                          money: dict[tuple[int, ...], Decimal]
+                          ) -> Generator[PurchaseDeferred, None, tuple[OrderIntent, ...]]:
     # pylint: disable=too-many-arguments,too-many-positional-arguments
-    """Report an empty executable BUY queue after its calculation completes."""
-    result = calculate_purchase_intents(strategy, snapshot, ownership, marks, rules, money)
-    if not result:
-        reporting.print_purchase_deferral()
-    return result
+    """Yield a deferral when the completed executable BUY calculation is empty."""
+    with preserve_step_stop():
+        result = calculate_purchase_intents(strategy, snapshot, ownership, marks, rules, money)
+        if not result:
+            yield PurchaseDeferred()
+        return result

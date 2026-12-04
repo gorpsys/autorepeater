@@ -8,7 +8,7 @@ from unittest.mock import call, patch
 
 import pytest
 
-from autorepeater import composite_config
+from autorepeater import composite_config, reporting
 from autorepeater.strategy_contract import UnsupportedSourceError
 
 
@@ -253,7 +253,8 @@ def test_foreign_errors_are_isolated_with_one_read_and_validation(documents, tmp
                       wraps=composite_config.read_composite_document) as read, \
             patch.object(composite_config, 'validate_composite_config',
                          wraps=composite_config.validate_composite_config) as validate:
-        config = composite_config.select_composite_config('GOOD')
+        config = composite_config.select_composite_config(
+            'GOOD', warn=reporting.print_config_warning)
     assert config.name == 'GOOD'
     assert read.call_args_list == [call(path) for path in sorted([good, bad, broken])]
     assert validate.call_count == 2
@@ -291,7 +292,9 @@ def test_foreign_duplicates_warn_without_blocking_selection(documents, caplog):
     documents('good.json')
     first = documents('first.json', 'OTHER')
     second = documents('second.json', 'OTHER')
-    assert composite_config.select_composite_config('GOOD').name == 'GOOD'
+    selected = composite_config.select_composite_config(
+        'GOOD', warn=reporting.print_config_warning)
+    assert selected.name == 'GOOD'
     assert len(caplog.records) == 1
     message = caplog.records[0].message
     assert 'duplicate' in message and 'OTHER' in message
@@ -302,10 +305,12 @@ def test_previously_warned_foreign_error_fails_when_selected(documents, caplog):
     """A previous warning cannot turn later selection of that file into success."""
     documents('good.json')
     documents('bad.json', 'BAD', components=[])
-    assert composite_config.select_composite_config('GOOD').name == 'GOOD'
+    selected = composite_config.select_composite_config(
+        'GOOD', warn=reporting.print_config_warning)
+    assert selected.name == 'GOOD'
     assert len(caplog.records) == 1
     with pytest.raises(ValueError, match='components'):
-        composite_config.select_composite_config('BAD')
+        composite_config.select_composite_config('BAD', warn=reporting.print_config_warning)
 
 
 @pytest.mark.parametrize('payload', ['{"name": "MISSING",', '', '[]', '{"name": 123}'])
@@ -315,7 +320,7 @@ def test_unidentified_invalid_json_is_not_recovered(documents, tmp_path, caplog,
     broken = tmp_path / 'MISSING.json'
     broken.write_text(payload, encoding='utf-8')
     with pytest.raises(UnsupportedSourceError, match='unsupported src: MISSING') as error:
-        composite_config.select_composite_config('MISSING')
+        composite_config.select_composite_config('MISSING', warn=reporting.print_config_warning)
     assert str(broken) in str(error.value)
     assert len(caplog.records) == 1
     assert str(broken) in caplog.records[0].message
@@ -402,7 +407,7 @@ def test_unreadable_document_does_not_infer_name(documents, caplog):
     path = documents('one.json')
     with patch('builtins.open', side_effect=PermissionError('cannot read')):
         with pytest.raises(UnsupportedSourceError, match='unsupported src: GOOD') as error:
-            composite_config.select_composite_config('GOOD')
+            composite_config.select_composite_config('GOOD', warn=reporting.print_config_warning)
     assert str(path) in str(error.value)
     assert len(caplog.records) == 1
     assert str(path) in caplog.records[0].message and 'cannot read' in caplog.records[0].message

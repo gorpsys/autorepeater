@@ -1,14 +1,18 @@
 """Account source snapshots, target quantities, and synchronization events."""
+from collections.abc import Generator
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import cast
 
-from autorepeater import reporting
 from autorepeater.account_config import AccountConfig, select_account_config
+from autorepeater.diagnostic_facts import (
+    AccountSourceHeader, AccountSourcePosition, AccountSourceTotal, Fact, consume_steps,
+    preserve_step_stop,
+)
 from autorepeater.portfolio import TargetPortfolio
 from autorepeater.rebalance_policy import leaf_decision
 from autorepeater.strategy_budget import available_budget
-from autorepeater.strategy_contract import PreparationContext
+from autorepeater.strategy_contract import PreparationContext, StrategyDiagnostics
 from autorepeater.strategy_data import InstrumentType, PortfolioEntry, PositionEvent, StrategyData
 from autorepeater.strategy_allocation import normalize_profile, position_value
 from autorepeater.strategy_plan import (
@@ -29,9 +33,8 @@ class PreparedAccountSource:
 
 
 def prepare_account_source(src: str, context: PreparationContext) -> PreparedAccountSource:
-    # pylint: disable=unused-argument
     """Resolve an exact config name; the source ID belongs only to its document."""
-    config = select_account_config(src)
+    config = select_account_config(src, warn=getattr(context, 'warn', None))
     return PreparedAccountSource(config.source_account_id, config)
 
 
@@ -48,18 +51,8 @@ class AccountStrategy:
         self.config = prepared.config
 
     def load_snapshot(self, data: StrategyData) -> tuple[dict[str, PortfolioEntry], Decimal]:
-        """Read and report the source; cash does not contribute to its target or value."""
-        reporting.print_account_header('src')
-        portfolio = data.get_portfolio(self.src)
-        total = Decimal('0')
-        positions = {}
-        for position in portfolio.positions:
-            reporting.print_strategy_position(position)
-            if position.instrument_type != InstrumentType.CURRENCY:
-                positions[position.uid] = position
-                total += _position_value(position)
-        reporting.print_total(total)
-        return positions, total
+        """Read the source; cash does not contribute to its target or value."""
+        return consume_steps(_load_snapshot_steps(self, data))
 
     def build_target(self, snapshot: tuple[dict[str, PortfolioEntry], Decimal],
                      budget: Decimal) -> TargetPortfolio:
@@ -117,3 +110,22 @@ class AccountStrategy:
     def should_rebalance(self, event: PositionEvent, dst_account_id: str) -> bool:
         """Source changes and unblocked populated destinations initiate a check."""
         return check_triggers(event, self.src, dst_account_id)
+
+
+def _load_snapshot_steps(strategy: AccountStrategy, data: StrategyData
+                         ) -> Generator[Fact, None, tuple[dict[str, PortfolioEntry], Decimal]]:
+    with preserve_step_stop():
+        yield AccountSourceHeader()
+        portfolio = data.get_portfolio(strategy.src)
+        total = Decimal('0')
+        positions = {}
+        for position in portfolio.positions:
+            yield AccountSourcePosition(position)
+            if position.instrument_type != InstrumentType.CURRENCY:
+                positions[position.uid] = position
+                total += _position_value(position)
+        yield AccountSourceTotal(total)
+        return positions, total
+
+
+ACCOUNT_DIAGNOSTICS = StrategyDiagnostics(snapshot_steps=_load_snapshot_steps)

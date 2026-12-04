@@ -53,7 +53,7 @@ from t_tech.invest.services import OperationsStreamService
 from t_tech.invest.services import MarketDataService
 
 from autorepeater.index_config import AllocationDriftRange
-from autorepeater.account_strategy import AccountStrategy
+from autorepeater.account_strategy import ACCOUNT_DIAGNOSTICS, AccountStrategy
 from autorepeater.account_strategy import PreparedAccountSource
 from autorepeater.account_config import AccountConfig
 from autorepeater.index_config import IndexConfig, IndexInstrument
@@ -68,7 +68,10 @@ from autorepeater.execution import ExecutionOutcome, ExecutionState
 from autorepeater.execution_data import AccountReadiness, ExecutionData, ExecutionSnapshot
 from autorepeater.order_execution import TInvestOrderExecutor
 from autorepeater.tinvest_execution_data import TInvestExecutionData
-from autorepeater.strategy_contract import AlgorithmDefinition, Strategy
+from autorepeater.diagnostic_facts import consume_steps
+from autorepeater.strategy_contract import (
+    AlgorithmDefinition, Strategy, StrategyDiagnostics, iter_strategy_snapshot,
+)
 from autorepeater.strategy_data import DataAccessError
 from autorepeater.strategy_data import InstrumentInfo
 from autorepeater.strategy_data import InstrumentMatch
@@ -345,7 +348,9 @@ def test_account_strategy_uses_own_data_port_and_models(caplog):
         'share', 'SHR', 'share1', InstrumentType.SHARE, 'TQBR')]
 
     with caplog.at_level(logging.INFO, logger=logging_config.LOGGER_NAME):
-        snapshot = account_strategy('4').load_snapshot(data)
+        snapshot = consume_steps(iter_strategy_snapshot(
+            account_strategy('4'), data, diagnostics=ACCOUNT_DIAGNOSTICS),
+            reporting.emit_diagnostic)
     target = account_strategy('4', reserve='0').build_target(snapshot, Decimal('21'))
 
     assert target == TargetPortfolio(
@@ -1095,7 +1100,9 @@ def test_account_strategy_fractional_target(client, caplog):
     """Source cash is reported but excluded; quantities and prices share one snapshot."""
     strategy = account_strategy('4', reserve='0.1')
     with caplog.at_level(logging.INFO, logger=logging_config.LOGGER_NAME):
-        snapshot = strategy.load_snapshot(TInvestStrategyData(client))
+        snapshot = consume_steps(iter_strategy_snapshot(
+            strategy, TInvestStrategyData(client), diagnostics=ACCOUNT_DIAGNOSTICS),
+            reporting.emit_diagnostic)
 
     positions, total = snapshot
     assert total == Decimal('204.000000000')
@@ -1175,7 +1182,9 @@ def test_account_strategy_load_error(client, caplog):
 
     with caplog.at_level(logging_config.IMPORTANT, logger=logging_config.LOGGER_NAME), \
             pytest.raises(DataAccessError) as exc_info:
-        account_strategy('4').load_snapshot(TInvestStrategyData(client))
+        consume_steps(iter_strategy_snapshot(
+            account_strategy('4'), TInvestStrategyData(client), diagnostics=ACCOUNT_DIAGNOSTICS),
+            reporting.emit_diagnostic)
 
     assert exc_info.value.__cause__ is error
     assert client.mock_calls == [call.operations.get_portfolio(account_id='4')]
@@ -1594,7 +1603,8 @@ with patch('t_tech.invest.Client', side_effect=AssertionError('SDK client forbid
                         '-d', 'destination', '--debug']
             with patch.object(index_config, 'read_index_document',
                               wraps=index_config.read_index_document) as reads, \\
-                    patch.object(reporting, 'print_index_config_warning') as warnings:
+                    patch.object(reporting, 'print_config_warning',
+                                 autospec=True, spec_set=True) as warnings:
                 main.main()
                 assert_one_preparation(reads, warnings)
             assert launches[-1] == (name, reserve, True)
@@ -1606,7 +1616,8 @@ with patch('t_tech.invest.Client', side_effect=AssertionError('SDK client forbid
                 params = {'algoritm': 'INDEX', 'src': name, 'dst': 'destination'} if query else {}
                 with patch.object(index_config, 'read_index_document',
                                   wraps=index_config.read_index_document) as reads, \\
-                        patch.object(reporting, 'print_index_config_warning') as warnings:
+                        patch.object(reporting, 'print_config_warning',
+                                     autospec=True, spec_set=True) as warnings:
                     result = handler.handler({'queryStringParameters': params}, None)
                     assert_one_preparation(reads, warnings)
                 assert result['statusCode'] == 200
@@ -1654,7 +1665,8 @@ with patch('t_tech.invest.Client', side_effect=AssertionError('SDK client forbid
             os.environ.update(INVEST_TOKEN='test-token', DST_ACCOUNT='destination', **environment)
             with patch.object(index_config, 'read_index_document',
                               wraps=index_config.read_index_document) as reads, \\
-                    patch.object(reporting, 'print_index_config_warning') as warnings:
+                    patch.object(reporting, 'print_config_warning',
+                                 autospec=True, spec_set=True) as warnings:
                 result = handler.handler({}, None)
                 assert Counter(Path(item.args[0]) for item in reads.call_args_list) == Counter(
                     {path: 3 for path in configs.glob('*.json')})
@@ -2044,9 +2056,12 @@ def test_configured_index_entrypoints(configured_indexes, monkeypatch, entrypoin
     execution.get_readiness.return_value = AccountReadiness(False, False, False, 0)
     execution.get_destination.return_value = ExecutionSnapshot(
         PortfolioSnapshot(()), Decimal(100), {}, {}, {'rub': Decimal(100)}, {}, (), True)
-    with patch.object(IndexStrategy, 'load_snapshot', autospec=True,
-                      side_effect=TestException()) as snapshot, \
-            patch.object(runner_module, 'Client', autospec=True) as sdk_client, \
+    definition = strategies.ALGORITHMS['INDEX']
+    snapshot = create_autospec(definition.diagnostics.snapshot_steps, spec_set=True,
+                               side_effect=TestException())
+    monkeypatch.setitem(strategies.ALGORITHMS, 'INDEX', replace(
+        definition, diagnostics=StrategyDiagnostics(snapshot_steps=snapshot)))
+    with patch.object(runner_module, 'Client', autospec=True) as sdk_client, \
             patch.object(runner_module, 'TInvestStrategyData',
                          autospec=True) as data_class, \
             patch.object(runner_module, 'TInvestExecutionData', autospec=True,
@@ -3183,9 +3198,9 @@ def fixture_calibration_cli(client, index_sdk_config, monkeypatch, tmp_path):
     monkeypatch.setattr(calibration.os, 'environ', {
         'READ_ONLY_INVEST_TOKEN': 'synthetic-read-only-token', 'IMOEX_CONFIG_PATH': str(path),
     })
-    with patch('t_tech.invest.Client', autospec=True) as constructor, \
-            patch('autorepeater.runner.Runner', autospec=True) as runner, \
-            patch('autorepeater.repeater.AutoRepeater', autospec=True) as engine:
+    with patch('t_tech.invest.Client', autospec=True, spec_set=True) as constructor, \
+            patch('autorepeater.runner.Runner', autospec=True, spec_set=True) as runner, \
+            patch('autorepeater.repeater.AutoRepeater', autospec=True, spec_set=True) as engine:
         constructor.return_value.__enter__.return_value = client
         monkeypatch.setattr(calibration, 'Client', constructor)
         yield constructor
@@ -3277,10 +3292,13 @@ def test_index_calibration_uses_injected_clock(
         return received
 
     clock = Mock(side_effect=sample_time)
-    with caplog.at_level(25, logger='tinkoffBot'):
+    with caplog.at_level(logging.INFO, logger=logging_config.LOGGER_NAME):
         calibration.main([], clock=clock)
     clock.assert_has_calls([call(), call()])
     assert clock.call_count == 2
+    selected = [message for message in caplog.messages
+                if message.startswith('Selected index instrument:')]
+    assert selected
     report = json.loads(caplog.messages[-1])
     assert report['snapshot_started_at'] == started.isoformat()
     assert report['snapshot_received_at'] == received.isoformat()

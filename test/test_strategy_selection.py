@@ -6,17 +6,18 @@ import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import ANY, Mock, call, patch
+from test.test_strategy_contract import contract_case
+from unittest.mock import ANY, Mock, call, create_autospec, patch
 
 import pytest
 
 from autorepeater import account_config, strategies
 from autorepeater import index_config
 from autorepeater import composite_config
+from autorepeater import reporting
 from autorepeater import runner as runner_module
 from autorepeater import serverless
 from autorepeater.index_config import load_index_configs, select_index_config
-from autorepeater.index_strategy import IndexQuote
 from autorepeater.account_strategy import PreparedAccountSource
 from autorepeater.account_config import AccountConfig
 from autorepeater.execution import ExecutionOutcome, ExecutionState
@@ -98,7 +99,7 @@ def test_selected_valid_config_survives_foreign_errors(documents, tmp_path, capl
     broken = tmp_path / 'broken.json'
     broken.write_text('{"name": "GOOD",', encoding='utf-8')
     with patch('builtins.open', wraps=open) as reads:
-        prepared = strategies.prepare_strategy('INDEX', 'GOOD')
+        prepared = strategies.prepare_strategy('INDEX', 'GOOD', warn=reporting.print_config_warning)
         assert len(caplog.records) == 2
         strategy = strategies.create_strategy(prepared)
         assert len(caplog.records) == 2
@@ -151,7 +152,7 @@ def test_foreign_duplicate_warns_once(documents, caplog):
     documents('one.json')
     documents('two.json', 'OTHER')
     documents('three.json', 'OTHER')
-    strategies.prepare_strategy('INDEX', 'GOOD')
+    strategies.prepare_strategy('INDEX', 'GOOD', warn=reporting.print_config_warning)
     assert len(caplog.records) == 1
     assert 'duplicate' in caplog.messages[0] and 'OTHER' in caplog.messages[0]
 
@@ -161,7 +162,8 @@ def test_foreign_invalid_duplicate_warns_once_per_problem(documents, caplog):
     documents('good.json')
     documents('one.json', 'OTHER')
     documents('two.json', 'OTHER', reserve='NaN')
-    strategies.create_strategy(strategies.prepare_strategy('INDEX', 'GOOD'))
+    prepared = strategies.prepare_strategy('INDEX', 'GOOD', warn=reporting.print_config_warning)
+    strategies.create_strategy(prepared)
     assert len(caplog.records) == 2
     assert sum('reserve' in message for message in caplog.messages) == 1
     assert sum(message.startswith('duplicate strategy name:')
@@ -220,10 +222,10 @@ def test_unreadable_foreign_file_is_independently_diagnosed(documents, chosen, c
                       side_effect=[PermissionError('cannot read'),
                                    json.loads(good.read_text(encoding='utf-8'))]) as read:
         if chosen == 'GOOD':
-            assert select_index_config(chosen).name == 'GOOD'
+            assert select_index_config(chosen, warn=reporting.print_config_warning).name == 'GOOD'
         else:
             with pytest.raises(ValueError) as error:
-                select_index_config(chosen)
+                select_index_config(chosen, warn=reporting.print_config_warning)
             assert str(bad) in str(error.value)
         assert read.call_count == 2
     assert len(caplog.records) == 1
@@ -261,15 +263,8 @@ def test_old_creation_interface_is_removed():
         runner_module.Runner('token', '123', 'dst')
 
 
-@pytest.mark.parametrize('entrypoint', ['cli', 'cloud', 'runner'])
-@pytest.mark.parametrize('foreign', [
-    'schema', 'syntax', 'missing_name', 'duplicate',
-    'duplicate_key', 'unknown_root', 'unknown_instrument'])
-def test_launch_prepares_and_warns_once(documents, tmp_path, monkeypatch, caplog,
-                                        entrypoint, foreign):
-    """All application launches use one preparation, read pass, and warning pass."""
-    caplog.set_level(logging.WARNING, logger='tinkoffBot')
-    documents('good.json')
+def write_foreign_selection_documents(documents, tmp_path, foreign):
+    """Put one foreign catalog problem next to the valid selected document."""
     if foreign == 'schema':
         documents('bad.json', 'BAD', reserve='NaN')
     elif foreign == 'syntax':
@@ -290,6 +285,30 @@ def test_launch_prepares_and_warns_once(documents, tmp_path, monkeypatch, caplog
     else:
         documents('bad.json', 'BAD')
         documents('duplicate.json', 'BAD')
+
+
+def check_warning_before_parameter_read(caplog):
+    """Keep the real parameter read and assert the catalog warning precedes it."""
+    get_param = serverless.get_param
+
+    def read_parameter(params, name, env_name, default=None):
+        assert len(caplog.records) == 1
+        assert 'bad.json' in caplog.messages[0]
+        return get_param(params, name, env_name, default)
+
+    return read_parameter
+
+
+@pytest.mark.parametrize('entrypoint', ['cli', 'cloud', 'runner'])
+@pytest.mark.parametrize('foreign', [
+    'schema', 'syntax', 'missing_name', 'duplicate',
+    'duplicate_key', 'unknown_root', 'unknown_instrument'])
+def test_launch_prepares_and_warns_once(documents, tmp_path, monkeypatch, caplog,
+                                        entrypoint, foreign):
+    """All application launches use one preparation, read pass, and warning pass."""
+    caplog.set_level(logging.WARNING, logger='tinkoffBot')
+    documents('good.json')
+    write_foreign_selection_documents(documents, tmp_path, foreign)
     monkeypatch.setenv('INVEST_TOKEN', 'synthetic-token')
     monkeypatch.setenv('SRC_ACCOUNT', 'GOOD')
     monkeypatch.setenv('ALGORITM', 'INDEX')
@@ -299,21 +318,26 @@ def test_launch_prepares_and_warns_once(documents, tmp_path, monkeypatch, caplog
     prepare = Mock(wraps=selected_definition.prepare_source)
     create = Mock(wraps=selected_definition.create)
     monkeypatch.setitem(strategies.ALGORITHMS, 'INDEX', AlgorithmDefinition(prepare, create))
+    engine = create_autospec(runner_module.AutoRepeater, instance=True, spec_set=True)
+    engine.sync_accounts.return_value = NOOP
     with patch.object(index_config, 'read_index_document',
                       wraps=index_config.read_index_document) as read, \
-            patch.object(runner_module, 'Client', autospec=True) as client, \
+            patch.object(runner_module, 'Client', autospec=True, spec_set=True) as client, \
             patch.object(cli, 'configure_local_logging', autospec=True), \
             patch.object(serverless, 'configure_yc_logging'), \
+            patch.object(serverless, 'get_param', autospec=True, spec_set=True,
+                         side_effect=check_warning_before_parameter_read(caplog)), \
             patch.object(runner_module, 'print_all_portfolio'), \
-            patch.object(runner_module.Runner, '_create_repeater', autospec=True) as engine:
-        engine.return_value.sync_accounts.return_value = NOOP
+            patch.object(runner_module.Runner, '_create_repeater', autospec=True, spec_set=True,
+                         return_value=engine):
         if entrypoint == 'cli':
             cli.main()
         elif entrypoint == 'cloud':
             result = serverless.handler({'queryStringParameters': {}}, None)
             assert result['body'] == 'Success sync, GOOD dst!'
         else:
-            prepared = strategies.prepare_strategy('INDEX', 'GOOD')
+            prepared = strategies.prepare_strategy('INDEX', 'GOOD',
+                                                   warn=reporting.print_config_warning)
             client.assert_not_called()
             runner_module.Runner('synthetic-token', prepared, 'dst').run_sync()
         prepare.assert_called_once_with('GOOD', ANY)
@@ -324,9 +348,9 @@ def test_launch_prepares_and_warns_once(documents, tmp_path, monkeypatch, caplog
         assert 'bad.json' in caplog.messages[0]
         client.assert_called_once()
         if entrypoint == 'cli':
-            engine.return_value.mainflow.assert_called_once_with('dst')
+            engine.mainflow.assert_called_once_with('dst')
         else:
-            engine.return_value.sync_accounts.assert_called_once_with('dst')
+            engine.sync_accounts.assert_called_once_with('dst')
 
 
 def write_strict_selection_document(tmp_path, monkeypatch, algoritm, problem, diagnostic):
@@ -702,7 +726,7 @@ def test_foreign_validation_errors_include_path(documents, tmp_path, caplog, pay
     documents('good.json')
     path = tmp_path / 'bad.json'
     path.write_text(payload, encoding='utf-8')
-    assert select_index_config('GOOD').name == 'GOOD'
+    assert select_index_config('GOOD', warn=reporting.print_config_warning).name == 'GOOD'
     assert len(caplog.records) == 1 and str(path) in caplog.messages[0]
     with pytest.raises(ValueError):
         load_index_configs()
@@ -746,16 +770,22 @@ def test_calibrator_uses_same_single_pass_selection(documents, monkeypatch, capl
     if explicit:
         documents('bad.json', 'BAD', reserve='NaN')
     monkeypatch.setenv('READ_ONLY_INVEST_TOKEN', 'synthetic-read-only')
-    snapshot = {'ONE': IndexQuote('one', Decimal('10'), 1)}
+    caplog.set_level(logging.INFO, logger=reporting.logger.name)
+    _, data = contract_case('INDEX')
     with patch.object(index_config, 'read_index_document',
                       wraps=index_config.read_index_document) as read, \
-            patch.object(calibration, 'Client') as client, \
-            patch.object(calibration.IndexStrategy, 'load_snapshot', return_value=snapshot), \
+            patch.object(calibration, 'Client', autospec=True, spec_set=True) as client, \
+            patch.object(calibration, 'TInvestStrategyData',
+                         autospec=True, spec_set=True, return_value=data), \
             patch.object(calibration.reporting, 'print_index_calibration'):
         calibration.main(['--src', 'GOOD'] if explicit else [])
         assert read.call_count == (2 if explicit else 1)
-        assert len(caplog.records) == (1 if explicit else 0)
+        warnings = [logging.WARNING] if explicit else []
+        assert [record.levelno for record in caplog.records] == [*warnings, logging.INFO]
+        assert caplog.messages[-1] == (
+            'Selected index instrument: ONE uid=uid class_code=TQBR api_trade_available=True')
         client.assert_called_once()
+        data.get_last_prices.assert_called_once_with(['uid'])
 
 
 def test_registry_import_does_not_read_files_or_sdk(guarded_import_script):

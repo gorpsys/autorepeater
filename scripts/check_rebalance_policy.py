@@ -14,12 +14,15 @@ from pathlib import Path
 import random
 from typing import Any
 
+from autorepeater import reporting
 from autorepeater.account_config import AccountConfig
 from autorepeater.account_strategy import AccountStrategy, PreparedAccountSource
 from autorepeater.cash_facts import FeeInclusion, MoneyAmount, OrderAmounts
 from autorepeater.composite_strategy import (
-    CompositeSnapshot, CompositeStrategy, PreparedCompositeComponent, PreparedCompositeSource,
+    COMPOSITE_DIAGNOSTICS, CompositeSnapshot, CompositeStrategy,
+    PreparedCompositeComponent, PreparedCompositeSource,
 )
+from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.execution import ExecutionReceipt, OrderExecutionError, execute_plan
 from autorepeater.execution_data import (
     AccountReadiness, ExecutionData, ExecutionSnapshot, TradeRules,
@@ -29,14 +32,16 @@ from autorepeater.index_config import (
     AllocationDriftRange, IndexConfig, IndexInstrument, load_index_config,
 )
 from autorepeater.index_strategy import IndexQuote, IndexStrategy
-from autorepeater.order_plan import OrderPlan, build_order_plan
+from autorepeater.order_plan import OrderPlan, build_order_plan_steps
 from autorepeater.pass_planning import finalize_strategy_plan, prepare_strategy_context
 from autorepeater.portfolio import TargetPortfolio
 from autorepeater.rebalance_policy import allocation_drift
 from autorepeater.strategy_allocation import build_marks, recovered_capital
-from autorepeater.strategy_contract import PreparedStrategy, Strategy
+from autorepeater.strategy_contract import (
+    PreparedStrategy, Strategy, StrategyDiagnostics, iter_strategy_plan,
+)
 from autorepeater.strategy_data import InstrumentType, PortfolioEntry, PortfolioSnapshot
-from autorepeater.strategy_plan import StrategyContext, TradeMode, exact_sum
+from autorepeater.strategy_plan import StrategyContext, StrategyPlan, TradeMode, exact_sum
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -254,16 +259,25 @@ class ModelExecution:
         return self.receipts[order_id]
 
 
+def _plan_with_diagnostics(strategy: Strategy, snapshot: object,
+                           inputs: StrategyContext,
+                           diagnostics: StrategyDiagnostics | None) -> StrategyPlan:
+    return consume_steps(iter_strategy_plan(
+        strategy, snapshot, inputs, diagnostics=diagnostics), reporting.emit_diagnostic)
+
+
 def model_plan(strategy: Strategy, snapshot: object, model: ExecutionData, *,
-               funding: FundingInputs | None = None) -> OrderPlan:
+               funding: FundingInputs | None = None,
+               diagnostics: StrategyDiagnostics | None = None) -> OrderPlan:
     """Build a real policy and bounded lot plan on an offline model state."""
     state = model.get_destination('MODEL')
     profile = strategy.allocation_profile(snapshot)
     inputs, unassigned = prepare_strategy_context(profile, state)
-    plan = strategy.build_plan(snapshot, inputs)
+    plan = _plan_with_diagnostics(strategy, snapshot, inputs, diagnostics)
     plan, ownership, uids = finalize_strategy_plan(plan, inputs, unassigned, state)
     rules = model.get_trade_rules('MODEL', uids)
-    return build_order_plan(plan, state, ownership, inputs.marks, rules, funding=funding)
+    return consume_steps(build_order_plan_steps(
+        plan, state, ownership, inputs.marks, rules, funding=funding), reporting.emit_diagnostic)
 
 
 def _index_replay(strategy, snapshot, budget, manifest, rng):  # pylint: disable=too-many-locals
@@ -351,11 +365,15 @@ def model_leaf(uids=('a',), reserve='0', limit='0'):
     return IndexStrategy(config), {uid: IndexQuote(uid, D(10), 1, 'rub') for uid in uids}
 
 
-def compose(children, weights):
+def compose(children, weights, *, child_diagnostics=None):
     """Prepared opaque children follow production factories, without a registry mutation."""
+    if child_diagnostics is None:
+        child_diagnostics = (None,) * len(children)
     components = tuple(PreparedCompositeComponent(
-        'MODEL', str(index), D(weight), PreparedStrategy(lambda child: child, child, 'MODEL'))
-        for index, (child, weight) in enumerate(zip(children, weights)))
+        'MODEL', str(index), D(weight),
+        PreparedStrategy(lambda value: value, child, 'MODEL', diagnostics=diagnostics))
+        for index, (child, weight, diagnostics) in enumerate(
+            zip(children, weights, child_diagnostics, strict=True)))
     return CompositeStrategy(PreparedCompositeSource('MODEL', components, D('.2')))
 
 
@@ -373,8 +391,9 @@ def protected_shared_sales(plan):
                            {'x': 10, 'a': 1, 'b': 1}, ZERO)
     ownership = {child.path: {item.uid: item.quantity for item in child.positions}
                  for child in children}
-    result = build_order_plan(plan, model.get_destination('MODEL'), ownership, model.prices,
-                              model.get_trade_rules('MODEL', model.prices))
+    result = consume_steps(build_order_plan_steps(
+        plan, model.get_destination('MODEL'), ownership, model.prices,
+        model.get_trade_rules('MODEL', model.prices)), reporting.emit_diagnostic)
     return len(result.sells)
 
 
@@ -383,9 +402,11 @@ def composite_acceptance():  # pylint: disable=too-many-locals
     first, snap_a = model_leaf(('a',))
     second, snap_b = model_leaf(('b',))
     root, snapshot = compose((first, second), ('.6', '.3')), CompositeSnapshot((snap_a, snap_b))
-    plans = [root.build_plan(snapshot, context(root, snapshot, D(100000), (
-        entry('a', D(left), D(10)), entry('b', D(right), D(10)))))
-        for left, right in ((8000, 2000), (6700, 3300))]
+    plans = []
+    for left, right in ((8000, 2000), (6700, 3300)):
+        inputs = context(root, snapshot, D(100000), (
+            entry('a', D(left), D(10)), entry('b', D(right), D(10))))
+        plans.append(_plan_with_diagnostics(root, snapshot, inputs, COMPOSITE_DIAGNOSTICS))
     reserve_leaf, reserve_snapshot = model_leaf(reserve='.006')
     reserve_snapshot['a'].price = D('10.5')
     model = ModelExecution({'a': D(9940)}, {'a': D('10.5')}, {'a': 1}, D(600))
@@ -400,10 +421,12 @@ def composite_acceptance():  # pylint: disable=too-many-locals
     floor = funded_plan.strategy.cash_floor  # pylint: disable=no-member
     child, child_snapshot = model_leaf(reserve='.1')
     inner = compose((child, child), ('.6', '.3'))
-    nested = compose((inner, child), ('.8', '.1'))
+    nested = compose((inner, child), ('.8', '.1'),
+                     child_diagnostics=(COMPOSITE_DIAGNOSTICS, None))
     nested_snapshot = CompositeSnapshot((CompositeSnapshot((child_snapshot, child_snapshot)),
                                          child_snapshot))
-    nested_plan = nested.build_plan(nested_snapshot, context(nested, nested_snapshot, D(1000)))
+    nested_plan = _plan_with_diagnostics(
+        nested, nested_snapshot, context(nested, nested_snapshot, D(1000)), COMPOSITE_DIAGNOSTICS)
     unassigned_model = ModelExecution({'unknown': D(100)},
                                       {'a': D(10), 'unknown': D(10)}, {'a': 1, 'unknown': 1}, ZERO)
     unfunded = model_plan(first, snap_a, unassigned_model)
@@ -415,13 +438,15 @@ def composite_acceptance():  # pylint: disable=too-many-locals
     shared = compose((owner_a, owner_b), ('.6', '.4'))
     shared_snapshot = CompositeSnapshot((owner_snapshot_a, owner_snapshot_b))
     positions = (entry('x', D(10), D(10)),)
-    shared_plan = shared.build_plan(
-        shared_snapshot, context(shared, shared_snapshot, D(1000), positions))
+    shared_plan = _plan_with_diagnostics(
+        shared, shared_snapshot, context(shared, shared_snapshot, D(1000), positions),
+        COMPOSITE_DIAGNOSTICS)
     pieces = [next(item.quantity for item in child_plan.positions if item.uid == 'x')
               for child_plan in shared_plan.children]
     owner_snapshot_b['b'].price = D(20)
-    changed = shared.build_plan(
-        shared_snapshot, context(shared, shared_snapshot, D(1000), positions))
+    changed = _plan_with_diagnostics(
+        shared, shared_snapshot, context(shared, shared_snapshot, D(1000), positions),
+        COMPOSITE_DIAGNOSTICS)
     return {'drift_budgets': [str(child.budget.quantize(D(1))) for child in plans[0].children],
             'capital_shortage_budgets': [str(child.budget.quantize(D(1)))
                                          for child in plans[1].children],

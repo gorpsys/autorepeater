@@ -78,6 +78,7 @@ class Runner:
         self.sandbox = sandbox
         self.params = params if params is not None else RunnerParams.from_environment()
         self.strategy = create_strategy(prepared_strategy)
+        self.diagnostics = prepared_strategy.diagnostics
         self.dst = dst
 
     def run(self) -> None:
@@ -110,6 +111,7 @@ class Runner:
                                   fx_pair_uids=self.params.fx_pair_uids)
                   if sources is not None else None)
         autorepeater = AutoRepeater(self.strategy, data, TInvestExecutionData(client, data),
-                                    TInvestOrderExecutor(client), market=market)
+                                    TInvestOrderExecutor(client), market=market,
+                                    diagnostics=self.diagnostics)
         autorepeater.set_debug(self.params.debug)
         return autorepeater

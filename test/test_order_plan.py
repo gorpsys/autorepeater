@@ -5,7 +5,10 @@ from decimal import Decimal as D
 
 import pytest
 
-from autorepeater import order_plan, purchase_plan
+from autorepeater import execution, order_plan, purchase_plan, reporting
+from autorepeater.diagnostic_facts import (
+    PurchaseDeferred, SaleDeferred, SnapshotDeferred, consume_steps,
+)
 from autorepeater.execution_data import ActiveOrder, ExecutionSnapshot, TradeRules
 from autorepeater.fx import FxSnapshot
 from autorepeater.fx_funding import FundingInputs
@@ -102,12 +105,19 @@ def test_unassigned_sale_and_dust_are_separate_from_buy_only():
 
 @pytest.mark.parametrize('change', [{'limits_ready': False}, {'active_orders': ('active',)}])
 def test_unready_defers_everything(change, caplog):
-    """Unready planning logs account blockers in the existing format."""
+    """A blocked snapshot yields one readiness fact and no physical intentions."""
     caplog.set_level('INFO', logger='tinkoffBot')
     snapshot = replace(destination({'X': D(20)}), **change)
-    result = build_order_plan(leaf(sell=True), snapshot,
-                              {(): {'X': D(20)}}, {'X': D(1)}, rules('X'))
+    args = (leaf(sell=True), snapshot, {(): {'X': D(20)}}, {'X': D(1)}, rules('X'))
+    pure = build_order_plan(*args)
+    assert not caplog.records
+    facts = []
+    result = consume_steps(order_plan.build_order_plan_steps(*args), facts.append)
+    assert result == pure
     assert not result.sells and not result.buys
+    assert facts == [SnapshotDeferred(
+        'planning', snapshot.limits_ready, len(snapshot.active_orders), (('rub', D(100)),))]
+    reporting.emit_diagnostic(facts[0])
     assert caplog.messages == [
         'Defer execution: active orders or unavailable/blocked limits; stage=planning '
         f'limits_ready={snapshot.limits_ready} active_orders={len(snapshot.active_orders)} '
@@ -131,7 +141,7 @@ def test_ready_uses_shared_predicate_once(snapshot, expected, caplog, monkeypatc
         return not expected
 
     monkeypatch.setattr(order_plan, 'order_snapshot_ready', predicate)
-    assert order_plan.ready(snapshot, stage='refresh') is not expected
+    assert execution.ready_with_diagnostics(snapshot, stage='refresh') is not expected
     assert calls == [snapshot]
     if expected:
         assert caplog.messages == [
@@ -141,40 +151,93 @@ def test_ready_uses_shared_predicate_once(snapshot, expected, caplog, monkeypatc
         assert not caplog.records
 
 
-@pytest.mark.parametrize('module, function', [
-    (order_plan, '_sale_capacities'), (purchase_plan, '_candidate'),
+def test_readiness_formatting_does_not_rehash_currency_keys(caplog):
+    """Defer with the original pair order even when a loaded key cannot be hashed again."""
+
+    class Currency(str):
+        """A currency with a hash initially usable for the loaded snapshot."""
+
+        hashable = True
+
+        def __hash__(self):
+            assert self.hashable
+            return super().__hash__()
+
+    currency = Currency('rub')
+    cash = {'cny': D(12), currency: D(100)}
+    currency.hashable = False
+    snapshot = replace(destination(), limits_ready=False, available_cash=cash)
+
+    with caplog.at_level('INFO', logger='tinkoffBot'):
+        assert not execution.ready_with_diagnostics(snapshot, stage='refresh')
+    assert caplog.messages == [
+        'Defer execution: active orders or unavailable/blocked limits; '
+        'stage=refresh limits_ready=False active_orders=0 available_cash={cny: 12.0, rub: 100.0}']
+
+
+@pytest.mark.parametrize('module, function, error_type', [
+    (order_plan, '_sale_capacities', ValueError),
+    (order_plan, '_sale_capacities', StopIteration),
+    (purchase_plan, '_candidate', ValueError),
+    (purchase_plan, '_candidate', StopIteration),
 ])
 def test_sell_deferral_is_logged_before_later_calculation_fails(
-        module, function, caplog, monkeypatch):
+        module, function, error_type, caplog, monkeypatch):
     """A failure in another UID or BUY cannot discard the earlier SELL diagnosis."""
     caplog.set_level('INFO', logger='tinkoffBot')
     diagnosis = 'Defer SELL UID A: currency or API/BESTPRICE unavailable'
-    expected = ValueError('later calculation failure')
+    expected = error_type('later calculation failure')
 
-    def fail(*_args, **_kwargs):
+    def fail(*args):
+        if function == '_sale_capacities':
+            assert args[2] == 'B'
         assert caplog.messages == [diagnosis]
         raise expected
 
     # A is unavailable and must be handled before B despite the input order.
-    quantities = {'B': D(1), 'A': D(1)}
+    quantities = {'B': D(2), 'A': D(1)}
     monkeypatch.setattr(module, function, fail)
-    with pytest.raises(ValueError, match='later calculation failure') as error:
-        build_order_plan(leaf(target={'B': D(1)}, sell=True), destination(quantities),
-                         {(): quantities}, {'A': D(1), 'B': D(1)}, rules('B'))
-    assert error.value is expected
+    native_generator_stop = error_type is StopIteration and module is order_plan
+    raised_type = RuntimeError if native_generator_stop else error_type
+    message = ('generator raised StopIteration' if native_generator_stop
+               else 'later calculation failure')
+    with pytest.raises(raised_type, match=message) as error:
+        consume_steps(order_plan.build_order_plan_steps(
+            leaf(target={'B': D(1)}, sell=True), destination(quantities),
+            {(): quantities}, {'A': D(1), 'B': D(1)}, rules('B')),
+            reporting.emit_diagnostic)
+    if native_generator_stop:
+        assert error.value.__cause__ is expected
+        assert error.value.__context__ is expected
+    else:
+        assert error.value is expected
     assert caplog.messages == [diagnosis]
 
 
-def test_funding_validation_follows_sell_and_empty_buy_deferrals(caplog):
+def test_funding_validation_follows_sell_and_empty_buy_deferrals(caplog, monkeypatch):
     """Invalid FX rules are rejected after the domestic preview reports its results."""
     caplog.set_level('INFO', logger='tinkoffBot')
     funding = FundingInputs(fx_rules={'cny-rub': replace(rules('cny-rub')['cny-rub'], lot=True)})
-    with pytest.raises(ValueError, match=r'trade rules\[cny-rub\]: invalid lot'):
-        build_order_plan(leaf(sell=True), destination({'X': D(20)}), {(): {'X': D(20)}},
-                         {'X': D(1)}, {}, funding=funding)
-    assert caplog.messages == [
+    expected = [
         'Defer SELL UID X: currency or API/BESTPRICE unavailable',
-        'Defer purchases: no funded executable underweight lot']
+        'Defer purchases: no funded executable underweight lot',
+    ]
+    validate_rules = order_plan.validate_rules
+    fx_checks = []
+
+    def check_and_validate(observed):
+        if observed == funding.fx_rules:
+            fx_checks.append(observed)
+            assert caplog.messages == expected
+        return validate_rules(observed)
+
+    monkeypatch.setattr(order_plan, 'validate_rules', check_and_validate)
+    with pytest.raises(ValueError, match=r'trade rules\[cny-rub\]: invalid lot'):
+        consume_steps(order_plan.build_order_plan_steps(
+            leaf(sell=True), destination({'X': D(20)}), {(): {'X': D(20)}},
+            {'X': D(1)}, {}, funding=funding), reporting.emit_diagnostic)
+    assert fx_checks == [funding.fx_rules]
+    assert caplog.messages == expected
 
 
 def test_physical_calculations_use_only_loaded_inputs(monkeypatch):
@@ -199,13 +262,14 @@ def test_physical_calculations_use_only_loaded_inputs(monkeypatch):
         ownership, money = order_plan.prepare_order_preview(tree, snapshot, initial, marks, own)
         steps = list(order_plan.iter_sale_steps(tree, snapshot, ownership, own))
         assert steps == [('X', sell, 'residual')]
-        buys = purchase_plan.calculate_purchase_intents(
-            tree, snapshot, ownership, marks, own, money)
+        assert purchase_plan.calculate_purchase_intents(
+            tree, snapshot, ownership, marks, own, money) == (buy,)
         assert not purchase_plan.calculate_purchase_intents(
             tree, snapshot, ownership, marks, own, {(0,): D(0)})
-        plan = order_plan.finish_order_plan(tree, snapshot, marks, own,
-                                            (ownership, money, (sell,), buys),
-                                            funding=FundingInputs())
+        assert order_plan.sale_intents(tree, snapshot, ownership, own) == (sell,)
+        plan = build_order_plan(tree, snapshot, initial, marks, own, funding=FundingInputs())
+        assert plan == order_plan.build_prepared_order_plan(
+            tree, snapshot, marks, own, (ownership, money), funding=FundingInputs())
         assert plan.initial_sell_deltas(native=True) == {'X': D('3.5')}
     assert initial == {(0,): {}}
     assert ownership == {(0,): {}, (): {'X': D('3.5')}} and money == {(0,): D(100)}
@@ -280,10 +344,17 @@ def test_sale_intersects_own_cap_and_free_physical_quantity(cap, free, expected,
     """A constrained sale reports one residual whether zero or some lots fit."""
     caplog.set_level('INFO', logger='tinkoffBot')
     snapshot = replace(destination({'X': D(20)}), available_quantities={'X': D(free)})
-    result = build_order_plan(leaf(target={'Y': D(1)}, sell=True), snapshot,
-                              {(): {'X': D(20)}}, {'X': D(1), 'Y': D(1)},
-                              rules('X', 'Y', lot=10, sell=cap))
+    facts = []
+    result = consume_steps(order_plan.build_order_plan_steps(
+        leaf(target={'Y': D(1)}, sell=True), snapshot,
+        {(): {'X': D(20)}}, {'X': D(1), 'Y': D(1)},
+        rules('X', 'Y', lot=10, sell=cap)), facts.append)
     assert sum(item.lots for item in result.sells) == expected
+    assert result.sell_deltas == {'X': D(20)}
+    assert not caplog.records
+    assert facts == [SaleDeferred('X', 'residual'), PurchaseDeferred()]
+    for fact in facts:
+        reporting.emit_diagnostic(fact)
     assert caplog.messages == [
         'Defer SELL residual UID X: physical lot/ownership/own cap',
         'Defer purchases: no funded executable underweight lot']
@@ -294,8 +365,10 @@ def test_sale_intersects_own_cap_and_free_physical_quantity(cap, free, expected,
 def test_unavailable_sale_metadata_defers(rule, caplog):
     """An unavailable sale logs once before the empty purchase queue."""
     caplog.set_level('INFO', logger='tinkoffBot')
-    result = build_order_plan(leaf(sell=True), destination({'X': D(20)}),
-                              {(): {'X': D(20)}}, {'X': D(1)}, {'X': rule} if rule else {})
+    result = consume_steps(order_plan.build_order_plan_steps(
+        leaf(sell=True), destination({'X': D(20)}),
+        {(): {'X': D(20)}}, {'X': D(1)}, {'X': rule} if rule else {}),
+        reporting.emit_diagnostic)
     assert not result.sells
     assert caplog.messages == [
         'Defer SELL UID X: currency or API/BESTPRICE unavailable',

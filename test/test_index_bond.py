@@ -3,6 +3,7 @@ from decimal import Decimal as D
 from unittest.mock import create_autospec
 from test.test_index_currency import document
 
+from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.index_strategy import IndexStrategy
 from autorepeater.index_strategy import _resolve_index_instrument
 from autorepeater.strategy_data import InstrumentInfo, InstrumentMatch, PriceQuote, StrategyData
@@ -38,5 +39,5 @@ def test_bond_does_not_change_existing_share_etf_ticker_resolution():
         InstrumentMatch('share', 'SAME', 'share', _instrument_type('share'), 'S')]
     data.get_instrument.side_effect = lambda uid: InstrumentInfo(
         uid, 'SAME', uid, _instrument_type(uid), 'S' if uid == 'share' else 'B', 1, 'rub', True)
-    assert _resolve_index_instrument(data, 'SAME', {}).uid == 'share'
+    assert consume_steps(_resolve_index_instrument(data, 'SAME', {})).uid == 'share'
     data.get_instrument.assert_called_once_with('share')
