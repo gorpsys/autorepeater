@@ -11,10 +11,12 @@ from t_tech import invest
 
 from autorepeater import strategies
 from autorepeater.account_config import AccountConfig
-from autorepeater.account_strategy import AccountStrategy, PreparedAccountSource
+from autorepeater.account_strategy import (
+    ACCOUNT_DIAGNOSTICS, AccountStrategy, PreparedAccountSource,
+)
 from autorepeater.execution import OrderExecutor
 from autorepeater.execution_data import AccountReadiness, ExecutionData
-from autorepeater.index_strategy import IndexStrategy
+from autorepeater.index_strategy import INDEX_DIAGNOSTICS, IndexStrategy
 from autorepeater.logging_config import LOGGER_NAME
 from autorepeater.repeater import AutoRepeater
 from autorepeater.strategy_data import (
@@ -58,13 +60,13 @@ def test_any_board_is_eligible_when_api_tradable(board, caplog):
     assert not caplog.records
 
 
-def snapshot_engine(strategy, data):
+def snapshot_engine(strategy, data, *, diagnostics=None):
     """Run real snapshot orchestration with a ready destination and no broker effects."""
     execution = create_autospec(ExecutionData, instance=True, spec_set=True)
     execution.get_readiness.return_value = AccountReadiness(False, False, False, 0)
     execution.get_destination.return_value = destination()
     executor = create_autospec(OrderExecutor, instance=True, spec_set=True)
-    return AutoRepeater(strategy, data, execution, executor)
+    return AutoRepeater(strategy, data, execution, executor, diagnostics=diagnostics)
 
 
 def test_account_header_precedes_failed_portfolio_read(caplog):
@@ -72,7 +74,7 @@ def test_account_header_precedes_failed_portfolio_read(caplog):
     config = AccountConfig('source', 'src-id', Decimal('0'), Decimal('0'))
     strategy = AccountStrategy(PreparedAccountSource('src-id', config))
     data = create_autospec(StrategyData, instance=True, spec_set=True)
-    engine = snapshot_engine(strategy, data)
+    engine = snapshot_engine(strategy, data, diagnostics=ACCOUNT_DIAGNOSTICS)
     failure = DataAccessError('portfolio unavailable')
     messages_at_read = []
 
@@ -148,7 +150,7 @@ def test_index_selection_reports_in_sdk_order_before_late_failure(scenario, late
         for uid in scenario.rows]
     strategy, data = selection_case(candidates)
     strategy = IndexStrategy(replace(strategy.config, preferred_currency=scenario.preferred))
-    engine = snapshot_engine(strategy, data)
+    engine = snapshot_engine(strategy, data, diagnostics=INDEX_DIAGNOSTICS)
     caplog.set_level(logging.INFO, logger=LOGGER_NAME)
     expected = expected_index_diagnostics(candidates, scenario)
 
@@ -250,7 +252,7 @@ def test_multiple_available_candidates_choose_first_in_search_order_with_warning
     execution.get_destination.return_value = destination()
     execution.get_trade_rules.side_effect = RuntimeError('stop after selection')
     executor = create_autospec(OrderExecutor, instance=True, spec_set=True)
-    engine = AutoRepeater(strategy, data, execution, executor)
+    engine = AutoRepeater(strategy, data, execution, executor, diagnostics=INDEX_DIAGNOSTICS)
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
         with pytest.raises(RuntimeError, match='stop after selection'):
             engine.sync_accounts('dst')

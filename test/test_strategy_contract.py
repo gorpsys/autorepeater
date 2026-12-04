@@ -14,9 +14,9 @@ from unittest.mock import ANY, Mock, call, create_autospec, patch
 
 import pytest
 
-from autorepeater import strategy_contract
+from autorepeater import strategies, strategy_contract
 from autorepeater.index_config import AllocationDriftRange
-from autorepeater.account_strategy import AccountStrategy
+from autorepeater.account_strategy import ACCOUNT_DIAGNOSTICS, AccountStrategy
 from autorepeater.account_strategy import PreparedAccountSource
 from autorepeater.account_config import AccountConfig
 from autorepeater.composite_strategy import (
@@ -248,7 +248,10 @@ def test_snapshot_routes_preserve_opaque_results(case):
     plain_calls = data.mock_calls.copy()
     data.reset_mock()
     facts = []
-    assert consume_steps(iter_strategy_snapshot(strategy, data), facts.append) == plain
+    definition = strategies.ALGORITHMS.get(algorithm)
+    diagnostics = definition.diagnostics if definition is not None else None
+    assert consume_steps(iter_strategy_snapshot(
+        strategy, data, diagnostics=diagnostics), facts.append) == plain
     assert data.mock_calls == plain_calls
     assert [type(fact).__name__ for fact in facts] == {
         'ACCOUNT': ['AccountSourceHeader', 'AccountSourcePosition',
@@ -259,39 +262,29 @@ def test_snapshot_routes_preserve_opaque_results(case):
     }[algorithm]
 
 
-class HostileName(str):
-    """Allow installation with a known hash and reject incidental comparison."""
+def test_registered_diagnostics_depend_on_definition_not_strategy_type(monkeypatch):
+    """The same factory emits facts only through the registration that opted in."""
+    original, data = contract_case('INDEX')
+    registered = strategies.ALGORITHMS['INDEX']
+    prepare = create_autospec(registered.prepare_source, spec_set=True,
+                              return_value=original.config)
+    monkeypatch.setitem(strategies.ALGORITHMS, 'INDEX', AlgorithmDefinition(
+        prepare, registered.create, diagnostics=registered.diagnostics))
+    monkeypatch.setitem(strategies.ALGORITHMS, 'CUSTOM', AlgorithmDefinition(
+        prepare, registered.create))
+    builtin = strategies.prepare_strategy('INDEX', 'ONE')
+    custom = strategies.prepare_strategy('CUSTOM', 'ONE')
+    monkeypatch.delitem(strategies.ALGORITHMS, 'INDEX')
 
-    __hash__ = str.__hash__
-
-    def __eq__(self, other):
-        raise AssertionError('unexpected name comparison')
-
-
-class UnreadableDict:
-    """Fail if snapshot dispatch asks for the instance dictionary."""
-
-    def __get__(self, instance, owner):
-        raise AssertionError('unexpected instance dictionary read')
-
-    def __set__(self, instance, value):
-        raise AssertionError('unexpected instance dictionary write')
-
-
-@pytest.mark.parametrize('dictionary', [UnreadableDict(), vars(IndependentStrategy)['__dict__']])
-def test_inherited_pair_ignores_internal_instance_names_and_dict(dictionary):
-    """An inherited method keeps its facts despite unrelated instance attributes."""
-    inherited = type('InheritedIndex', (IndexStrategy,), {'__dict__': dictionary})
-    base, data = contract_case('INDEX')
-    strategy = inherited(base.config)
-    setattr(strategy, HostileName('_snapshot_step_pair'), None)
-    setattr(strategy, '_load_snapshot_steps', None)
     facts = []
-    snapshot = consume_steps(iter_strategy_snapshot(strategy, data), facts.append)
-    assert snapshot['ONE'].uid == 'uid'
+    builtin_result = consume_steps(iter_strategy_snapshot(
+        create_strategy(builtin), data, diagnostics=builtin.diagnostics), facts.append)
     assert facts == [IndexCandidate('ONE', 'uid', 'TQBR', selected=True)]
-    assert data.mock_calls == [call.find_instruments('ONE'), call.get_instrument('uid'),
-                               call.get_last_prices(['uid'])]
+    facts.clear()
+    custom_result = consume_steps(iter_strategy_snapshot(
+        create_strategy(custom), data, diagnostics=custom.diagnostics), facts.append)
+    assert custom_result == builtin_result
+    assert not facts
 
 
 @pytest.mark.parametrize('replacement', ['class', 'instance', 'other_instance', 'static'])
@@ -324,73 +317,6 @@ def test_public_method_replacement_is_invoked_once(replacement, monkeypatch):
     assert not data.mock_calls
 
 
-@pytest.mark.parametrize('invalid_pair', ['tuple', 'copied', 'hostile_name'])
-def test_first_class_marker_must_belong_to_its_defining_class(invalid_pair):
-    """An inherited public method alone does not authorize a marker override."""
-    original = vars(IndexStrategy)['_snapshot_step_pair']
-    if invalid_pair == 'tuple':
-        namespace = {'_snapshot_step_pair': (original.owner, original.plain, original.steps)}
-    elif invalid_pair == 'copied':
-        namespace = {'_snapshot_step_pair': original}
-    else:
-        namespace = {}
-    inherited = type('MarkedIndex', (IndexStrategy,), namespace)
-    if invalid_pair == 'hostile_name':
-        setattr(inherited, HostileName('_snapshot_step_pair'), None)
-    base, data = contract_case('INDEX')
-    facts = []
-    snapshot = consume_steps(iter_strategy_snapshot(inherited(base.config), data), facts.append)
-    assert snapshot['ONE'].uid == 'uid'
-    assert not facts
-    data.get_last_prices.assert_called_once_with(['uid'])
-
-
-def test_snapshot_adapter_leaves_public_name_collisions_to_python():
-    """A hash collision while resolving the public method keeps Python's error."""
-    class PublicCollision(HostileName):
-        """Collide specifically with load_snapshot on the instance."""
-
-        def __hash__(self):
-            return hash('load_snapshot')
-
-    strategy, data = contract_case('INDEX')
-    setattr(strategy, PublicCollision('other'), None)
-    with pytest.raises(AssertionError, match='unexpected name comparison'):
-        consume_steps(iter_strategy_snapshot(strategy, data))
-    assert not data.mock_calls
-
-
-def test_sparse_class_namespace_cannot_compare_hostile_keys():
-    """Read class dictionaries by stable item iteration before checking key types."""
-    class CollidingName(str):
-        """Collide with another raw key while allowing class creation."""
-
-        fail_on_comparison = False
-
-        def __hash__(self):
-            return hash('unrelated class name')
-
-        def __eq__(self, other):
-            if self.fail_on_comparison:
-                raise AssertionError('raw class keys were compared')
-            return str.__eq__(self, other)
-
-    assert hash(CollidingName('first')) != hash('load_snapshot')
-    inherited = type('SparseIndex', (IndexStrategy,),
-                     {CollidingName('first'): 1, CollidingName('second'): 2})
-    for index in range(200):
-        setattr(inherited, f'temporary_{index}', None)
-    for index in range(200):
-        delattr(inherited, f'temporary_{index}')
-    CollidingName.fail_on_comparison = True
-    base, data = contract_case('INDEX')
-    facts = []
-    snapshot = consume_steps(iter_strategy_snapshot(inherited(base.config), data), facts.append)
-    assert snapshot['ONE'].uid == 'uid'
-    assert not facts
-    data.get_last_prices.assert_called_once_with(['uid'])
-
-
 def test_custom_getattribute_descriptor_runs_only_for_the_public_method():
     """Static dispatch leaves the access descriptor to ordinary method resolution."""
     accesses = []
@@ -413,25 +339,6 @@ def test_custom_getattribute_descriptor_runs_only_for_the_public_method():
     assert consume_steps(iter_strategy_snapshot(strategy, data), facts.append) is result
     assert accesses == [strategy]
     load.assert_called_once_with(data)
-    assert not facts
-
-
-def test_changed_class_namespace_uses_public_snapshot(monkeypatch):
-    """A namespace iterator invalidated by a concurrent edit fails closed."""
-    class ChangedNamespace:  # pylint: disable=too-few-public-methods
-        """Raise the same error as a class namespace modified during iteration."""
-
-        @staticmethod
-        def items():
-            """Simulate a partial namespace read interrupted by a mutation."""
-            yield 'placeholder', None
-            raise RuntimeError('dictionary changed size during iteration')
-
-    monkeypatch.setattr(strategy_contract, 'vars', lambda _cls: ChangedNamespace(), raising=False)
-    strategy, data = contract_case('INDEX')
-    facts = []
-    snapshot = consume_steps(iter_strategy_snapshot(strategy, data), facts.append)
-    assert snapshot['ONE'].uid == 'uid'
     assert not facts
 
 
@@ -479,7 +386,10 @@ def test_snapshot_stop_preserves_identity_context_and_cause(error_type, route, m
             if route == 'direct':
                 strategy.load_snapshot(data)
             else:
-                consume_steps(iter_strategy_snapshot(strategy, data), facts.append)
+                definition = strategies.ALGORITHMS.get(route.upper())
+                diagnostics = definition.diagnostics if definition is not None else None
+                consume_steps(iter_strategy_snapshot(
+                    strategy, data, diagnostics=diagnostics), facts.append)
     assert raised.value is error
     # pylint: disable=unnecessary-dunder-call
     assert BaseException.__context__.__get__(error) is context
@@ -497,7 +407,8 @@ def test_consumer_stop_from_emitter_does_not_advance_snapshot():
     error = StopIteration('emitter failed')
     emitter = Mock(side_effect=error)
     with pytest.raises(StopIteration) as raised:
-        consume_steps(iter_strategy_snapshot(strategy, data), emitter)
+        consume_steps(iter_strategy_snapshot(
+            strategy, data, diagnostics=ACCOUNT_DIAGNOSTICS), emitter)
     assert raised.value is error
     emitter.assert_called_once_with(AccountSourceHeader())
     assert not data.mock_calls
@@ -520,7 +431,8 @@ def test_snapshot_preserves_error_with_readonly_traceback():
     facts = []
 
     with pytest.raises(ReadonlyTracebackError) as raised:
-        consume_steps(iter_strategy_snapshot(strategy, data), facts.append)
+        consume_steps(iter_strategy_snapshot(
+            strategy, data, diagnostics=ACCOUNT_DIAGNOSTICS), facts.append)
     assert raised.value is error
     assert facts == [AccountSourceHeader()]
     assert data.mock_calls == [call.get_portfolio('00123')]
@@ -618,7 +530,7 @@ def fixture_launch(monkeypatch):
     """Use the actual engine with autospec SDK execution and a separate own data port."""
     from t_tech import invest
     from t_tech.invest import services
-    from autorepeater import runner as runner_module, strategies
+    from autorepeater import runner as runner_module
 
     client = Mock(spec_set=['instruments', 'operations', 'orders', 'users', 'market_data'])
     for name, service in [('instruments', services.InstrumentsService),
@@ -722,7 +634,7 @@ def configure_filled_sdk(client):
 @pytest.mark.parametrize('entrypoint', ['run_sync', 'run', 'cli', 'query', 'environment'])
 def test_independent_algorithm_launches(entrypoint, invalid_config, launch, monkeypatch, tmp_path):
     """An independently registered algorithm uses every real launch path despite INDEX errors."""
-    from autorepeater import runner as runner_module, strategies
+    from autorepeater import runner as runner_module
     import handler as cloud
     import main as cli
 
@@ -801,7 +713,7 @@ def assert_launch_execution(launch, streaming):
 @pytest.mark.parametrize('level', [logging.INFO, logging.DEBUG])
 def test_runner_display_and_diagnostics_keep_sdk_calls_and_intents(mode, level, launch, caplog):
     """Actual Runner/engine trades without displaying other accounts."""
-    from autorepeater import runner as runner_module, strategies
+    from autorepeater import runner as runner_module
 
     client = launch[0]
     destination = client.operations.get_portfolio.return_value

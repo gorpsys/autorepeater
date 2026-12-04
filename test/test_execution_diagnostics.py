@@ -27,7 +27,7 @@ from autorepeater import (
 )
 from autorepeater.logging_config import LOGGER_NAME
 from autorepeater.portfolio import TargetPortfolio
-from autorepeater.index_strategy import IndexStrategy
+from autorepeater.index_strategy import INDEX_DIAGNOSTICS, IndexStrategy
 from autorepeater.strategy_data import (
     DataAccessError, InstrumentType, PortfolioEntry, PortfolioSnapshot, PositionEvent,
 )
@@ -524,7 +524,8 @@ def test_cloud_conditional_index_choice(
     data.get_last_prices.side_effect = prices
     logging_config.configure_yc_logging()
     with pytest.raises(DataAccessError if chosen else ValueError) as caught:
-        AutoRepeater(strategy, data, case.execution, case.executor).sync_accounts('dst')
+        AutoRepeater(strategy, data, case.execution, case.executor,
+                     diagnostics=INDEX_DIAGNOSTICS).sync_accounts('dst')
     if chosen:
         assert caught.value is failure
     else:

@@ -10,7 +10,7 @@ from autorepeater.diagnostic_facts import (
 from autorepeater.portfolio import TargetPortfolio
 from autorepeater.rebalance_policy import allocate_component_budget_steps
 from autorepeater.strategy_contract import (
-    PreparedStrategy, _StrategyStepPair, create_strategy, iter_strategy_plan,
+    PreparedStrategy, StrategyDiagnostics, create_strategy, iter_strategy_plan,
     iter_strategy_snapshot, validate_event_accounts,
 )
 from autorepeater.strategy_data import StrategyData
@@ -102,9 +102,10 @@ def _load_snapshot_steps(strategy: CompositeStrategy, data: StrategyData
                          ) -> Generator[Fact, None, CompositeSnapshot]:
     with preserve_step_stop():
         children = []
-        for child in strategy.children:
+        for child, component in zip(strategy.children, strategy.source.components):
             # Child loads historically ran inside the generator expression constructing the tuple.
-            snapshot = yield from native_generator_steps(iter_strategy_snapshot(child, data))
+            snapshot = yield from native_generator_steps(iter_strategy_snapshot(
+                child, data, diagnostics=component.prepared.diagnostics))
             children.append(snapshot)
         return CompositeSnapshot(tuple(children))
 
@@ -113,14 +114,16 @@ def _build_plan_steps(strategy: CompositeStrategy, snapshot: CompositeSnapshot,
                       context: StrategyContext) -> Generator[Fact, None, StrategyPlan]:
     with preserve_step_stop():
         validate_context(context)
-        profiles = strategy._child_profiles(snapshot)  # pylint: disable=protected-access
         allocation = yield from allocate_component_budget_steps(
-            context, profiles, tuple(item.weight for item in strategy.source.components),
+            context, strategy._child_profiles(snapshot),  # pylint: disable=protected-access
+            tuple(item.weight for item in strategy.source.components),
             strategy.source.component_drift_limit)
         plans = []
-        for child, child_snapshot, child_context in zip(
-                strategy.children, snapshot.children, allocation.children):
-            plan = yield from iter_strategy_plan(child, child_snapshot, child_context)
+        for child, component, child_snapshot, child_context in zip(
+                strategy.children, strategy.source.components, snapshot.children,
+                allocation.children):
+            plan = yield from iter_strategy_plan(
+                child, child_snapshot, child_context, diagnostics=component.prepared.diagnostics)
             validate_plan(plan, child_context)
             plans.append(plan)
         quantities, prices = {}, {}
@@ -137,7 +140,5 @@ def _build_plan_steps(strategy: CompositeStrategy, snapshot: CompositeSnapshot,
         return plan
 
 
-CompositeStrategy._snapshot_step_pair = _StrategyStepPair(  # pylint: disable=protected-access
-    CompositeStrategy, CompositeStrategy.load_snapshot, _load_snapshot_steps)
-CompositeStrategy._plan_step_pair = _StrategyStepPair(  # pylint: disable=protected-access
-    CompositeStrategy, CompositeStrategy.build_plan, _build_plan_steps)
+COMPOSITE_DIAGNOSTICS = StrategyDiagnostics(
+    snapshot_steps=_load_snapshot_steps, plan_steps=_build_plan_steps)

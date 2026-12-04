@@ -10,7 +10,9 @@ import pytest
 from autorepeater import strategies, strategy_contract
 from autorepeater import account_config, composite_config, index_config, reporting
 from autorepeater.account_strategy import prepare_account_source
-from autorepeater.composite_strategy import CompositeStrategy, prepare_composite_source
+from autorepeater.composite_strategy import (
+    COMPOSITE_DIAGNOSTICS, CompositeStrategy, prepare_composite_source,
+)
 from autorepeater.index_strategy import prepare_index_source
 from autorepeater.strategy_contract import (
     AlgorithmDefinition, PreparedStrategy, Strategy, UnsupportedSourceError,
@@ -67,7 +69,7 @@ def test_preparation_signatures_are_neutral_and_explicit():
     for prepare in (prepare_account_source, prepare_index_source, prepare_composite_source):
         assert list(inspect.signature(prepare).parameters) == ['src', 'context']
     assert strategies.ALGORITHMS['COMPOSITE'] == AlgorithmDefinition(
-        prepare_composite_source, CompositeStrategy)
+        prepare_composite_source, CompositeStrategy, diagnostics=COMPOSITE_DIAGNOSTICS)
 
 
 def test_public_create_strategy_reexports_neutral_helper():

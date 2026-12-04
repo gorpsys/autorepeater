@@ -27,7 +27,7 @@ from autorepeater.execution_data import (
 )
 from autorepeater.execution_market import ExecutionMarket
 from autorepeater.portfolio import TargetPortfolio
-from autorepeater.strategy_contract import Strategy
+from autorepeater.strategy_contract import PreparedStrategy, Strategy
 from autorepeater.strategy_data import (
     DataAccessError, PortfolioSnapshot, PositionEvent, StrategyData,
 )
@@ -643,7 +643,7 @@ def test_finite_entrypoints_propagate_readiness_failures(case, clock, entrypoint
         error = ExecutionDataError('readiness read deadline expired')
         error.__cause__ = TimeoutError('read deadline expired')
         case.execution.get_readiness.side_effect = error
-    prepared = object()
+    prepared = PreparedStrategy(lambda value: value, case.strategy, 'synthetic')
     with patch.object(runner.Runner, '_create_client', autospec=True, spec_set=True), \
             patch.object(runner.Runner, '_create_repeater', autospec=True, spec_set=True,
                          return_value=case.engine), \
@@ -675,7 +675,7 @@ def test_finite_entrypoints_finish_one_real_pass_without_subscribing(
     case.execution.get_readiness.side_effect = [BLOCKED, READY]
     case.executor.submit_order.return_value = ExecutionReceipt(
         'X', 'BUY', 'broker-X', 'FILL', 10, 10, {})
-    prepared = SimpleNamespace(source_display='BALANCED')
+    prepared = PreparedStrategy(lambda value: value, case.strategy, 'BALANCED')
     with patch.object(runner.Runner, '_create_client', autospec=True, spec_set=True), \
             patch.object(runner.Runner, '_create_repeater', autospec=True, spec_set=True,
                          return_value=case.engine), \

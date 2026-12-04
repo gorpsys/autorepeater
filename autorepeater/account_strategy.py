@@ -12,7 +12,7 @@ from autorepeater.diagnostic_facts import (
 from autorepeater.portfolio import TargetPortfolio
 from autorepeater.rebalance_policy import leaf_decision
 from autorepeater.strategy_budget import available_budget
-from autorepeater.strategy_contract import PreparationContext, _StrategyStepPair
+from autorepeater.strategy_contract import PreparationContext, StrategyDiagnostics
 from autorepeater.strategy_data import InstrumentType, PortfolioEntry, PositionEvent, StrategyData
 from autorepeater.strategy_allocation import normalize_profile, position_value
 from autorepeater.strategy_plan import (
@@ -128,5 +128,4 @@ def _load_snapshot_steps(strategy: AccountStrategy, data: StrategyData
         return positions, total
 
 
-AccountStrategy._snapshot_step_pair = _StrategyStepPair(  # pylint: disable=protected-access
-    AccountStrategy, AccountStrategy.load_snapshot, _load_snapshot_steps)
+ACCOUNT_DIAGNOSTICS = StrategyDiagnostics(snapshot_steps=_load_snapshot_steps)

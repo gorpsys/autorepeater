@@ -18,7 +18,7 @@ from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
 from autorepeater.index_config import IndexConfig, select_index_config
 from autorepeater.index_strategy import (
-    IndexCalculation, IndexQuote, IndexStrategy, calculate_index_target,
+    INDEX_DIAGNOSTICS, IndexCalculation, IndexQuote, IndexStrategy, calculate_index_target,
 )
 from autorepeater.strategy_budget import available_budget
 from autorepeater.strategy_contract import iter_strategy_snapshot
@@ -131,7 +131,8 @@ def main(argv: Sequence[str] | None = None, *,
         data = TInvestStrategyData(client)
         data.begin_snapshot()
         snapshot = cast(dict[str, IndexQuote], consume_steps(
-            iter_strategy_snapshot(strategy, data), reporting.emit_diagnostic))
+            iter_strategy_snapshot(strategy, data, diagnostics=INDEX_DIAGNOSTICS),
+            reporting.emit_diagnostic))
     received = clock()
     reserve = config.reserve
     scenarios = [

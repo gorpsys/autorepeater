@@ -3,21 +3,21 @@ from copy import deepcopy
 from decimal import Decimal
 import logging
 from test.test_strategy_contract import (
-    HostileName, IndependentSource, IndependentStrategy, UnreadableDict, contract_case,
-    pure_plan_target,
+    IndependentSource, IndependentStrategy, contract_case, pure_plan_target,
 )
 from types import MethodType
 from unittest.mock import Mock, call, create_autospec, patch
 
 import pytest
 
-from autorepeater import reporting, strategies, strategy_contract
+from autorepeater import reporting, strategies
+from autorepeater.account_strategy import ACCOUNT_DIAGNOSTICS
 from autorepeater.composite_config import CompositeComponent, CompositeConfig
 from autorepeater.composite_strategy import (
-    CompositeSnapshot, CompositeStrategy, PreparedCompositeComponent, PreparedCompositeSource,
-    prepare_composite_source,
+    COMPOSITE_DIAGNOSTICS, CompositeSnapshot, CompositeStrategy,
+    PreparedCompositeComponent, PreparedCompositeSource, prepare_composite_source,
 )
-from autorepeater.diagnostic_facts import AccountSourceHeader, AmbiguousOwnership, consume_steps
+from autorepeater.diagnostic_facts import AccountSourceHeader, consume_steps
 from autorepeater.logging_config import LOGGER_NAME
 from autorepeater.portfolio import TargetPortfolio, validate_target
 from autorepeater.strategy_contract import (
@@ -31,15 +31,20 @@ from autorepeater.strategy_plan import (AllocationProfile, StrategyContext, Stra
                                         StrategyPlan, TradeMode)
 
 
-def make_composite(children, weights=None, name='root', algorithms=None, sources=None):
+def make_composite(children, weights=None, name='root', algorithms=None, sources=None, *,
+                   diagnostics=None):
+    # pylint: disable=too-many-arguments
     """Create a composition from saved factories without a registry or config I/O."""
     weights = weights or ['0.25'] * len(children)
     algorithms = algorithms or ['LEAF'] * len(children)
     sources = sources or [str(index) for index in range(len(children))]
+    diagnostics = diagnostics if diagnostics is not None else (None,) * len(children)
     prepared = PreparedCompositeSource(name, tuple(
         PreparedCompositeComponent(algorithm, src, Decimal(weight),
-                                   PreparedStrategy(lambda value: value, child, src))
-        for child, weight, algorithm, src in zip(children, weights, algorithms, sources)),
+                                   PreparedStrategy(lambda value: value, child, src,
+                                                    diagnostics=adapter))
+        for child, weight, algorithm, src, adapter in zip(
+            children, weights, algorithms, sources, diagnostics, strict=True)),
             component_drift_limit=Decimal('0.20'))
     return CompositeStrategy(prepared)
 
@@ -77,7 +82,8 @@ def test_nested_plan_emits_shared_uid_before_late_child_fails(shared_plan_case, 
     """Root and inner warnings arrive in order before the custom child fails once."""
     branch, child_snapshot, context = shared_plan_case
     late, unreached = mock_child(), mock_child()
-    root = make_composite([branch, late, unreached], ['.5', '.25', '.25'])
+    root = make_composite([branch, late, unreached], ['.5', '.25', '.25'],
+                          diagnostics=(COMPOSITE_DIAGNOSTICS, None, None))
     snapshot = CompositeSnapshot((child_snapshot, object(), object()))
     original = error_type('late child error')
     args = [
@@ -98,27 +104,14 @@ def test_nested_plan_emits_shared_uid_before_late_child_fails(shared_plan_case, 
 
     late.build_plan.side_effect = fail
     with pytest.raises(error_type) as error:
-        consume_steps(iter_strategy_plan(root, snapshot, context), reporting.emit_diagnostic)
+        consume_steps(iter_strategy_plan(
+            root, snapshot, context, diagnostics=COMPOSITE_DIAGNOSTICS),
+            reporting.emit_diagnostic)
     assert error.value is original
     assert caplog.messages[-1] == 'custom child plan'
     assert len(caplog.records) == 3
     late.build_plan.assert_called_once()
     unreached.build_plan.assert_not_called()
-
-
-@pytest.mark.parametrize('dictionary', [UnreadableDict(), vars(IndependentStrategy)['__dict__']])
-def test_inherited_plan_pair_ignores_internal_instance_names_and_dict(shared_plan_case, dictionary):
-    """Instance shadows cannot disable inherited planning facts or read its dictionary."""
-    strategy, snapshot, context = shared_plan_case
-    inherited = type('InheritedComposite', (CompositeStrategy,), {'__dict__': dictionary})
-    marked = inherited(strategy.source)
-    setattr(marked, HostileName('_plan_step_pair'), None)
-    marked._build_plan_steps = None  # pylint: disable=protected-access
-    facts = []
-    assert consume_steps(iter_strategy_plan(marked, snapshot, context), facts.append) == (
-        strategy.build_plan(snapshot, context))
-    assert facts == [AmbiguousOwnership('uid', (
-        ((0,), Decimal('.6'), Decimal(6)), ((1,), Decimal('.4'), Decimal(4))))]
 
 
 @pytest.mark.parametrize('replacement', ['class', 'instance', 'other_instance', 'static'])
@@ -152,25 +145,6 @@ def test_plan_public_method_replacement_is_invoked_once(shared_plan_case, replac
         child.build_plan.assert_not_called()
 
 
-@pytest.mark.parametrize('invalid_pair', ['tuple', 'copied', 'hostile_name'])
-def test_first_plan_marker_must_belong_to_its_defining_class(shared_plan_case, invalid_pair):
-    """An unverified marker leaves the inherited method on its ordinary route."""
-    strategy, snapshot, context = shared_plan_case
-    original = vars(CompositeStrategy)['_plan_step_pair']
-    namespace = {}
-    if invalid_pair == 'tuple':
-        namespace['_plan_step_pair'] = (original.owner, original.plain, original.steps)
-    elif invalid_pair == 'copied':
-        namespace['_plan_step_pair'] = original
-    marked = type('MarkedComposite', (CompositeStrategy,), namespace)
-    if invalid_pair == 'hostile_name':
-        setattr(marked, HostileName('_plan_step_pair'), None)
-    facts = []
-    assert consume_steps(iter_strategy_plan(marked(strategy.source), snapshot, context),
-                         facts.append) == strategy.build_plan(snapshot, context)
-    assert not facts
-
-
 def test_plan_adapter_resolves_custom_getattribute_for_public_method_once(shared_plan_case):
     """A custom descriptor participates only when Python resolves the public method."""
     strategy, snapshot, context = shared_plan_case
@@ -196,8 +170,8 @@ def test_plan_adapter_resolves_custom_getattribute_for_public_method_once(shared
     assert not facts
 
 
-def test_plan_adapter_retains_override_and_metaclass_fallback(shared_plan_case, caplog):
-    """Public overrides can call super and keep their own diagnostics."""
+def test_custom_registration_uses_public_plan(shared_plan_case, caplog, monkeypatch):
+    """A user registration calls the public method, including an override with super."""
     strategy, snapshot, context = shared_plan_case
 
     class OverrideComposite(CompositeStrategy):
@@ -207,85 +181,16 @@ def test_plan_adapter_retains_override_and_metaclass_fallback(shared_plan_case, 
             logging.getLogger(LOGGER_NAME).warning('custom build')
             return super().build_plan(snapshot, context)
 
-    class CustomMeta(type):
-        """Ordinary lookup is required for a nonstandard metaclass."""
-
-    custom_meta = CustomMeta('CustomComposite', (CompositeStrategy,), {})
     expected = strategy.build_plan(snapshot, context)
-    for cls in (OverrideComposite, custom_meta):
-        actual = consume_steps(iter_strategy_plan(cls(strategy.source), snapshot, context),
-                               reporting.emit_diagnostic)
-        assert actual == expected
+    monkeypatch.setattr(strategies, 'ALGORITHMS', {})
+    strategies.register_algorithm('CUSTOM', AlgorithmDefinition(
+        lambda _src, _context: strategy.source, OverrideComposite))
+    prepared = strategies.prepare_strategy('CUSTOM', 'root')
+    actual = consume_steps(iter_strategy_plan(
+        create_strategy(prepared), snapshot, context, diagnostics=prepared.diagnostics),
+        reporting.emit_diagnostic)
+    assert actual == expected
     assert caplog.messages == ['custom build']
-
-
-def test_plan_adapter_falls_back_if_class_namespace_changes(shared_plan_case, monkeypatch):
-    """A partial class namespace read cannot select the built-in pair."""
-    strategy, snapshot, context = shared_plan_case
-
-    class ChangedNamespace:  # pylint: disable=too-few-public-methods
-        """Interrupt class namespace iteration like a concurrent edit."""
-
-        @staticmethod
-        def items():
-            """Raise after the first namespace entry."""
-            yield 'entry', None
-            raise RuntimeError('dictionary changed size during iteration')
-
-    monkeypatch.setattr(strategy_contract, 'vars', lambda _cls: ChangedNamespace(), raising=False)
-    facts = []
-    assert consume_steps(iter_strategy_plan(strategy, snapshot, context), facts.append) == (
-        strategy.build_plan(snapshot, context))
-    assert not facts
-
-
-def test_plan_adapter_leaves_public_name_collisions_to_python(shared_plan_case):
-    """A public lookup error propagates before any child is called."""
-    strategy, snapshot, context = shared_plan_case
-
-    class PublicCollision(HostileName):
-        """Collide with the requested public method."""
-
-        def __hash__(self):
-            return hash('build_plan')
-
-    setattr(strategy, PublicCollision('other'), None)
-    with pytest.raises(AssertionError, match='unexpected name comparison'):
-        consume_steps(iter_strategy_plan(strategy, snapshot, context))
-    for child in strategy.children:
-        child.build_plan.assert_not_called()
-
-
-def test_plan_adapter_leaves_sparse_namespace_keys_untouched(shared_plan_case):
-    """Inspect raw entries without hashing or comparing unusual class keys."""
-    strategy, snapshot, context = shared_plan_case
-
-    class CollidingName(str):
-        """Allow a collision at class creation, then reject comparison."""
-
-        fail_on_comparison = False
-
-        def __hash__(self):
-            return hash('other class attribute')
-
-        def __eq__(self, other):
-            if self.fail_on_comparison:
-                raise AssertionError('raw class keys were compared')
-            return str.__eq__(self, other)
-
-    assert hash(CollidingName('a')) != hash('build_plan')
-    subclass = type('SparseComposite', (CompositeStrategy,),
-                    {CollidingName('a'): 1, CollidingName('b'): 2})
-    for index in range(200):
-        setattr(subclass, f'temporary_{index}', None)
-    for index in range(200):
-        delattr(subclass, f'temporary_{index}')
-    strategy = subclass(strategy.source)
-    CollidingName.fail_on_comparison = True
-    facts = []
-    assert consume_steps(iter_strategy_plan(strategy, snapshot, context), facts.append) == (
-        strategy.build_plan(snapshot, context))
-    assert not facts
 
 
 @pytest.mark.parametrize('error_type', [DataAccessError, StopIteration])
@@ -294,7 +199,9 @@ def test_composite_emits_prior_snapshot_facts_when_custom_child_fails(error_type
     account, data = contract_case('ACCOUNT')
     custom = mock_child()
     unreached = mock_child()
-    strategy = make_composite([make_composite([account]), custom, unreached])
+    branch = make_composite([account], diagnostics=(ACCOUNT_DIAGNOSTICS,))
+    strategy = make_composite([branch, custom, unreached],
+                              diagnostics=(COMPOSITE_DIAGNOSTICS, None, None))
     original = error_type('late child error')
 
     def fail(port):
@@ -308,7 +215,8 @@ def test_composite_emits_prior_snapshot_facts_when_custom_child_fails(error_type
     expected_type = RuntimeError if error_type is StopIteration else error_type
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
         with pytest.raises(expected_type) as error:
-            consume_steps(iter_strategy_snapshot(strategy, data), reporting.emit_diagnostic)
+            consume_steps(iter_strategy_snapshot(
+                strategy, data, diagnostics=COMPOSITE_DIAGNOSTICS), reporting.emit_diagnostic)
     if error_type is StopIteration:
         assert str(error.value) == 'generator raised StopIteration'
         assert error.value.__cause__ is original
@@ -327,7 +235,8 @@ def test_composite_child_port_preserves_snapshot_generator_boundary(with_diagnos
     """An inner port failure keeps its original cause through nested compositions."""
     account, data = contract_case('ACCOUNT')
     unreached = mock_child()
-    strategy = make_composite([make_composite([account]), unreached])
+    branch = make_composite([account], diagnostics=(ACCOUNT_DIAGNOSTICS,))
+    strategy = make_composite([branch, unreached], diagnostics=(COMPOSITE_DIAGNOSTICS, None))
     original = StopIteration('child port failed')
     prior = LookupError('port lookup failed')
 
@@ -338,7 +247,8 @@ def test_composite_child_port_preserves_snapshot_generator_boundary(with_diagnos
     facts = []
     with pytest.raises(RuntimeError, match='generator raised StopIteration') as error:
         if with_diagnostics:
-            consume_steps(iter_strategy_snapshot(strategy, data), facts.append)
+            consume_steps(iter_strategy_snapshot(
+                strategy, data, diagnostics=COMPOSITE_DIAGNOSTICS), facts.append)
         else:
             strategy.load_snapshot(data)
     assert error.value.__cause__ is original

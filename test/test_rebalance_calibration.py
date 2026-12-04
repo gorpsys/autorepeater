@@ -16,7 +16,7 @@ import pytest
 
 from autorepeater import reporting
 from autorepeater.cash_facts import MoneyAmount
-from autorepeater.composite_strategy import CompositeStrategy
+from autorepeater.composite_strategy import COMPOSITE_DIAGNOSTICS, CompositeStrategy
 from autorepeater.execution import OrderExecutor
 from autorepeater.execution_data import AccountReadiness, ExecutionData
 from autorepeater.execution_market import ExecutionMarket
@@ -81,7 +81,8 @@ def compare_passes(case, *, valuation=None, funding=None, check_diagnostics=None
     assert debug is True
     if check_diagnostics is not None:
         check_diagnostics()
-    replay = calibration.model_plan(case.strategy, case.snapshot, case.model, funding=funding)
+    replay = calibration.model_plan(case.strategy, case.snapshot, case.model, funding=funding,
+                                    diagnostics=case.engine.diagnostics)
     if check_diagnostics is not None:
         check_diagnostics()
     assert working == replay
@@ -123,6 +124,7 @@ def test_shared_ownership_warning_matches_working_and_replay(pass_case, caplog, 
         case.strategy = CustomMeta('MetaComposite', (CompositeStrategy,), {})(composite.source)
     else:
         case.strategy = composite
+        case.engine.diagnostics = replace(COMPOSITE_DIAGNOSTICS, snapshot_steps=None)
     case.engine.strategy = case.strategy
     case.snapshot = calibration.CompositeSnapshot((first_snapshot, second_snapshot))
     case.strategy.load_snapshot = create_autospec(

@@ -13,7 +13,7 @@ from t_tech.invest.services import InstrumentsService, MarketDataService
 
 from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.index_config import IndexConfig, validate_index_config
-from autorepeater.index_strategy import IndexStrategy
+from autorepeater.index_strategy import INDEX_DIAGNOSTICS, IndexStrategy
 from autorepeater.logging_config import LOGGER_NAME
 from autorepeater.reporting import emit_diagnostic
 from autorepeater.strategies import create_strategy, prepare_strategy
@@ -128,7 +128,8 @@ def test_first_available_within_currency_group_preserves_sdk_order(
     payload = dict(config_document(), preferred_currency=preferred)
     strategy = IndexStrategy(validate_index_config(payload))
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        snapshot = consume_steps(iter_strategy_snapshot(strategy, data), emit_diagnostic)
+        snapshot = consume_steps(iter_strategy_snapshot(
+            strategy, data, diagnostics=INDEX_DIAGNOSTICS), emit_diagnostic)
     expected = str(group[0])
     assert snapshot['RU000A105104'].uid == expected
     assert snapshot['RU000A105104'].currency == currencies[group[0]]

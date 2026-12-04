@@ -6,6 +6,7 @@ import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
+from test.test_strategy_contract import contract_case
 from unittest.mock import ANY, Mock, call, create_autospec, patch
 
 import pytest
@@ -17,7 +18,6 @@ from autorepeater import reporting
 from autorepeater import runner as runner_module
 from autorepeater import serverless
 from autorepeater.index_config import load_index_configs, select_index_config
-from autorepeater.index_strategy import IndexQuote
 from autorepeater.account_strategy import PreparedAccountSource
 from autorepeater.account_config import AccountConfig
 from autorepeater.execution import ExecutionOutcome, ExecutionState
@@ -770,17 +770,22 @@ def test_calibrator_uses_same_single_pass_selection(documents, monkeypatch, capl
     if explicit:
         documents('bad.json', 'BAD', reserve='NaN')
     monkeypatch.setenv('READ_ONLY_INVEST_TOKEN', 'synthetic-read-only')
-    snapshot = {'ONE': IndexQuote('one', Decimal('10'), 1)}
+    caplog.set_level(logging.INFO, logger=reporting.logger.name)
+    _, data = contract_case('INDEX')
     with patch.object(index_config, 'read_index_document',
                       wraps=index_config.read_index_document) as read, \
             patch.object(calibration, 'Client', autospec=True, spec_set=True) as client, \
-            patch.object(calibration.IndexStrategy, 'load_snapshot',
-                         autospec=True, spec_set=True, return_value=snapshot), \
+            patch.object(calibration, 'TInvestStrategyData',
+                         autospec=True, spec_set=True, return_value=data), \
             patch.object(calibration.reporting, 'print_index_calibration'):
         calibration.main(['--src', 'GOOD'] if explicit else [])
         assert read.call_count == (2 if explicit else 1)
-        assert len(caplog.records) == (1 if explicit else 0)
+        warnings = [logging.WARNING] if explicit else []
+        assert [record.levelno for record in caplog.records] == [*warnings, logging.INFO]
+        assert caplog.messages[-1] == (
+            'Selected index instrument: ONE uid=uid class_code=TQBR api_trade_available=True')
         client.assert_called_once()
+        data.get_last_prices.assert_called_once_with(['uid'])
 
 
 def test_registry_import_does_not_read_files_or_sdk(guarded_import_script):

@@ -53,7 +53,7 @@ from t_tech.invest.services import OperationsStreamService
 from t_tech.invest.services import MarketDataService
 
 from autorepeater.index_config import AllocationDriftRange
-from autorepeater.account_strategy import AccountStrategy
+from autorepeater.account_strategy import ACCOUNT_DIAGNOSTICS, AccountStrategy
 from autorepeater.account_strategy import PreparedAccountSource
 from autorepeater.account_config import AccountConfig
 from autorepeater.index_config import IndexConfig, IndexInstrument
@@ -69,7 +69,9 @@ from autorepeater.execution_data import AccountReadiness, ExecutionData, Executi
 from autorepeater.order_execution import TInvestOrderExecutor
 from autorepeater.tinvest_execution_data import TInvestExecutionData
 from autorepeater.diagnostic_facts import consume_steps
-from autorepeater.strategy_contract import AlgorithmDefinition, Strategy, iter_strategy_snapshot
+from autorepeater.strategy_contract import (
+    AlgorithmDefinition, Strategy, StrategyDiagnostics, iter_strategy_snapshot,
+)
 from autorepeater.strategy_data import DataAccessError
 from autorepeater.strategy_data import InstrumentInfo
 from autorepeater.strategy_data import InstrumentMatch
@@ -346,8 +348,9 @@ def test_account_strategy_uses_own_data_port_and_models(caplog):
         'share', 'SHR', 'share1', InstrumentType.SHARE, 'TQBR')]
 
     with caplog.at_level(logging.INFO, logger=logging_config.LOGGER_NAME):
-        snapshot = consume_steps(iter_strategy_snapshot(account_strategy('4'), data),
-                                 reporting.emit_diagnostic)
+        snapshot = consume_steps(iter_strategy_snapshot(
+            account_strategy('4'), data, diagnostics=ACCOUNT_DIAGNOSTICS),
+            reporting.emit_diagnostic)
     target = account_strategy('4', reserve='0').build_target(snapshot, Decimal('21'))
 
     assert target == TargetPortfolio(
@@ -1097,8 +1100,9 @@ def test_account_strategy_fractional_target(client, caplog):
     """Source cash is reported but excluded; quantities and prices share one snapshot."""
     strategy = account_strategy('4', reserve='0.1')
     with caplog.at_level(logging.INFO, logger=logging_config.LOGGER_NAME):
-        snapshot = consume_steps(iter_strategy_snapshot(strategy, TInvestStrategyData(client)),
-                                 reporting.emit_diagnostic)
+        snapshot = consume_steps(iter_strategy_snapshot(
+            strategy, TInvestStrategyData(client), diagnostics=ACCOUNT_DIAGNOSTICS),
+            reporting.emit_diagnostic)
 
     positions, total = snapshot
     assert total == Decimal('204.000000000')
@@ -1178,8 +1182,9 @@ def test_account_strategy_load_error(client, caplog):
 
     with caplog.at_level(logging_config.IMPORTANT, logger=logging_config.LOGGER_NAME), \
             pytest.raises(DataAccessError) as exc_info:
-        consume_steps(iter_strategy_snapshot(account_strategy('4'), TInvestStrategyData(client)),
-                      reporting.emit_diagnostic)
+        consume_steps(iter_strategy_snapshot(
+            account_strategy('4'), TInvestStrategyData(client), diagnostics=ACCOUNT_DIAGNOSTICS),
+            reporting.emit_diagnostic)
 
     assert exc_info.value.__cause__ is error
     assert client.mock_calls == [call.operations.get_portfolio(account_id='4')]
@@ -2051,9 +2056,12 @@ def test_configured_index_entrypoints(configured_indexes, monkeypatch, entrypoin
     execution.get_readiness.return_value = AccountReadiness(False, False, False, 0)
     execution.get_destination.return_value = ExecutionSnapshot(
         PortfolioSnapshot(()), Decimal(100), {}, {}, {'rub': Decimal(100)}, {}, (), True)
-    with patch.object(IndexStrategy, 'load_snapshot', autospec=True,
-                      side_effect=TestException()) as snapshot, \
-            patch.object(runner_module, 'Client', autospec=True) as sdk_client, \
+    definition = strategies.ALGORITHMS['INDEX']
+    snapshot = create_autospec(definition.diagnostics.snapshot_steps, spec_set=True,
+                               side_effect=TestException())
+    monkeypatch.setitem(strategies.ALGORITHMS, 'INDEX', replace(
+        definition, diagnostics=StrategyDiagnostics(snapshot_steps=snapshot)))
+    with patch.object(runner_module, 'Client', autospec=True) as sdk_client, \
             patch.object(runner_module, 'TInvestStrategyData',
                          autospec=True) as data_class, \
             patch.object(runner_module, 'TInvestExecutionData', autospec=True,

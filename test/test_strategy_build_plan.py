@@ -9,7 +9,8 @@ from autorepeater import reporting
 from autorepeater.account_config import AccountConfig
 from autorepeater.account_strategy import AccountStrategy, PreparedAccountSource
 from autorepeater.composite_strategy import (
-    CompositeSnapshot, CompositeStrategy, PreparedCompositeComponent, PreparedCompositeSource,
+    COMPOSITE_DIAGNOSTICS, CompositeSnapshot, CompositeStrategy,
+    PreparedCompositeComponent, PreparedCompositeSource,
 )
 from autorepeater.diagnostic_facts import AmbiguousOwnership, consume_steps
 from autorepeater.index_config import AllocationDriftRange, IndexConfig, IndexInstrument
@@ -45,11 +46,14 @@ def leaf(kind='INDEX', reserve='.1', limit='.1', uids=('a',)):
     return IndexStrategy(config), {uid: IndexQuote(uid, D(10), 1) for uid in uids}
 
 
-def composite(children, weights, limit='.2'):
+def composite(children, weights, limit='.2', *, diagnostics=None):
     """Saved factories permit repeated occurrences without registry or file reads."""
+    diagnostics = diagnostics if diagnostics is not None else (None,) * len(children)
     components = tuple(PreparedCompositeComponent(
-        'OPAQUE', str(index), D(weight), PreparedStrategy(lambda item: item, child, 'model'))
-        for index, (child, weight) in enumerate(zip(children, weights)))
+        'OPAQUE', str(index), D(weight),
+        PreparedStrategy(lambda item: item, child, 'model', diagnostics=adapter))
+        for index, (child, weight, adapter) in enumerate(
+            zip(children, weights, diagnostics, strict=True)))
     return CompositeStrategy(PreparedCompositeSource('MODEL', components, D(limit)))
 
 
@@ -194,7 +198,7 @@ def test_nested_repeated_children_floor_paths_shared_uid_and_unassigned(caplog):
     child, child_snapshot = leaf(reserve='.1')
     inner = composite((child, child), ('.6', '.3'))
     inner_snapshot = CompositeSnapshot((child_snapshot, child_snapshot))
-    root = composite((inner, child), ('.8', '.1'))
+    root = composite((inner, child), ('.8', '.1'), diagnostics=(COMPOSITE_DIAGNOSTICS, None))
     snapshot = CompositeSnapshot((inner_snapshot, child_snapshot))
     inputs = context(root, snapshot, '1000', (entry('unknown', '2'), entry('a', '8.2')))
     facts = []
@@ -202,7 +206,8 @@ def test_nested_repeated_children_floor_paths_shared_uid_and_unassigned(caplog):
             patch('pathlib.Path.open', side_effect=AssertionError('build I/O')), \
             patch.object(reporting.logger, 'warning', side_effect=AssertionError('build logging')):
         plan = root.build_plan(snapshot, inputs)
-        assert consume_steps(iter_strategy_plan(root, snapshot, inputs), facts.append) == plan
+        assert consume_steps(iter_strategy_plan(
+            root, snapshot, inputs, diagnostics=COMPOSITE_DIAGNOSTICS), facts.append) == plan
     assert not caplog.records
     assert facts == [
         AmbiguousOwnership('a', (((0,), D('.648'), D('7.2')), ((1,), D('.09'), D(1)))),

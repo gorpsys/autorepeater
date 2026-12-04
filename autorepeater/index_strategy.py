@@ -16,7 +16,7 @@ from autorepeater.portfolio import TargetPortfolio
 from autorepeater.instrument_selection import prefer_instrument_currency
 from autorepeater.rebalance_policy import leaf_decision
 from autorepeater.strategy_budget import available_budget
-from autorepeater.strategy_contract import PreparationContext, _StrategyStepPair
+from autorepeater.strategy_contract import PreparationContext, StrategyDiagnostics
 from autorepeater.strategy_data import (
     InstrumentInfo, InstrumentMatch, InstrumentType, PositionEvent, StrategyData,
 )
@@ -189,8 +189,7 @@ def _load_snapshot_steps(strategy: IndexStrategy, data: StrategyData
         return snapshot
 
 
-IndexStrategy._snapshot_step_pair = _StrategyStepPair(  # pylint: disable=protected-access
-    IndexStrategy, IndexStrategy.load_snapshot, _load_snapshot_steps)
+INDEX_DIAGNOSTICS = StrategyDiagnostics(snapshot_steps=_load_snapshot_steps)
 
 
 @dataclass

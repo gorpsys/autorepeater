@@ -1,8 +1,7 @@
 """Shared structural contract and runtime validation for strategies."""
 from collections.abc import Callable, Generator
-from dataclasses import dataclass
-from types import MethodType
-from typing import Protocol, cast
+from dataclasses import dataclass, field
+from typing import Any, Protocol, cast
 
 from autorepeater.diagnostic_facts import Fact, preserve_step_stop
 from autorepeater.strategy_plan import AllocationProfile, StrategyContext, StrategyPlan
@@ -13,12 +12,26 @@ class UnsupportedSourceError(ValueError):
     """The selected algorithm cannot prepare this source."""
 
 
+# Each callback uses the strategy and snapshot types of the paired factory.
+SnapshotSteps = Callable[[Any, StrategyData], Generator[Fact, None, object]]
+PlanSteps = Callable[[Any, Any, StrategyContext], Generator[Fact, None, StrategyPlan]]
+
+
+@dataclass(frozen=True)
+class StrategyDiagnostics:
+    """Optional fact-producing operations paired with a strategy factory."""
+
+    snapshot_steps: SnapshotSteps | None = None
+    plan_steps: PlanSteps | None = None
+
+
 @dataclass(frozen=True)
 class PreparedStrategy:
     """One launch's factory and opaque prepared source, with a display label."""
     create: Callable[[object], 'Strategy']
     prepared_source: object
     source_display: str
+    diagnostics: StrategyDiagnostics | None = field(default=None, kw_only=True)
 
 
 class PreparationContext(Protocol):  # pylint: disable=too-few-public-methods
@@ -33,6 +46,7 @@ class AlgorithmDefinition:
     """Separate source preparation from strategy construction."""
     prepare_source: Callable[[str, PreparationContext], object]
     create: Callable[[object], 'Strategy']
+    diagnostics: StrategyDiagnostics | None = field(default=None, kw_only=True)
 
 
 class Strategy(Protocol):
@@ -54,65 +68,24 @@ class Strategy(Protocol):
         """Decide strictly bool from one event without data reads or logging."""
 
 
-@dataclass(frozen=True, slots=True)
-class _StrategyStepPair:
-    """Bind an original method to the companion steps owned by its class."""
-    owner: type
-    plain: Callable[..., object]
-    steps: Callable[..., Generator[Fact, None, object]]
-
-
-def _strategy_step_pair(strategy: Strategy, method_name: str,
-                        pair_name: str) -> _StrategyStepPair | None:
-    # Exact types keep custom metaclasses, string keys and markers on the public route.
-    # pylint: disable=unidiomatic-typecheck
-    cls = type(strategy)
-    if type(cls) is not type:
-        return None
-    bases = cls.__mro__
-    try:
-        entries = tuple(tuple(vars(base).items()) for base in bases)
-    except RuntimeError:
-        return None
-    if any(type(key) is not str for namespace in entries for key, _ in namespace):
-        return None
-    namespaces = tuple(dict(namespace) for namespace in entries)
-    access = next((ns['__getattribute__'] for ns in namespaces if '__getattribute__' in ns), None)
-    if access is not object.__getattribute__:
-        return None
-    plain = next((ns[method_name] for ns in namespaces if method_name in ns), None)
-    for base, namespace in zip(bases, namespaces):
-        if pair_name in namespace:
-            pair = namespace[pair_name]
-            if type(pair) is _StrategyStepPair and pair.owner is base and pair.plain is plain:
-                return pair
-            break
-    return None
-
-
-def iter_strategy_snapshot(strategy: Strategy, data: StrategyData) -> Generator[Fact, None, object]:
-    """Collect built-in facts while honoring the public method of any custom strategy."""
+def iter_strategy_snapshot(strategy: Strategy, data: StrategyData, *,
+                           diagnostics: StrategyDiagnostics | None = None
+                           ) -> Generator[Fact, None, object]:
+    """Use the configured steps or call the public snapshot method once."""
     with preserve_step_stop():
-        pair = _strategy_step_pair(strategy, 'load_snapshot', '_snapshot_step_pair')
-        method = strategy.load_snapshot
-        # pylint: disable-next=unidiomatic-typecheck
-        if (pair is not None and type(method) is MethodType
-                and method.__self__ is strategy and method.__func__ is pair.plain):
-            return (yield from pair.steps(strategy, data))
-        return method(data)
+        if diagnostics is not None and diagnostics.snapshot_steps is not None:
+            return (yield from diagnostics.snapshot_steps(strategy, data))
+        return strategy.load_snapshot(data)
 
 
-def iter_strategy_plan(strategy: Strategy, snapshot: object, context: StrategyContext
+def iter_strategy_plan(strategy: Strategy, snapshot: object, context: StrategyContext, *,
+                       diagnostics: StrategyDiagnostics | None = None
                        ) -> Generator[Fact, None, StrategyPlan]:
-    """Collect built-in planning facts while honoring custom public methods."""
+    """Use the configured steps or call the public planning method once."""
     with preserve_step_stop():
-        pair = _strategy_step_pair(strategy, 'build_plan', '_plan_step_pair')
-        method = strategy.build_plan
-        # pylint: disable-next=unidiomatic-typecheck
-        if (pair is not None and type(method) is MethodType
-                and method.__self__ is strategy and method.__func__ is pair.plain):
-            return cast(StrategyPlan, (yield from pair.steps(strategy, snapshot, context)))
-        return method(snapshot, context)
+        if diagnostics is not None and diagnostics.plan_steps is not None:
+            return (yield from diagnostics.plan_steps(strategy, snapshot, context))
+        return strategy.build_plan(snapshot, context)
 
 
 def validate_strategy(strategy: object) -> Strategy:

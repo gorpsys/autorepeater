@@ -1,9 +1,13 @@
 """Explicit algorithm registration and one-launch source preparation."""
 from collections.abc import Callable
 
-from autorepeater.account_strategy import AccountStrategy, prepare_account_source
-from autorepeater.composite_strategy import CompositeStrategy, prepare_composite_source
-from autorepeater.index_strategy import IndexStrategy, prepare_index_source
+from autorepeater.account_strategy import (
+    ACCOUNT_DIAGNOSTICS, AccountStrategy, prepare_account_source,
+)
+from autorepeater.composite_strategy import (
+    COMPOSITE_DIAGNOSTICS, CompositeStrategy, prepare_composite_source,
+)
+from autorepeater.index_strategy import INDEX_DIAGNOSTICS, IndexStrategy, prepare_index_source
 from autorepeater.strategy_contract import AlgorithmDefinition, PreparedStrategy
 from autorepeater.strategy_contract import UnsupportedSourceError
 from autorepeater.strategy_contract import create_strategy as create_prepared_strategy
@@ -48,7 +52,8 @@ class _PreparationContext:  # pylint: disable=too-few-public-methods
         self.path.append(pair)
         try:
             return PreparedStrategy(
-                definition.create, definition.prepare_source(src, self), str(src))
+                definition.create, definition.prepare_source(src, self), str(src),
+                diagnostics=definition.diagnostics)
         finally:
             self.path.pop()
 
@@ -58,6 +63,9 @@ def prepare_strategy(algoritm, src, *, warn: Callable[[str], None] | None = None
     return _PreparationContext(warn).prepare(algoritm, src)
 
 
-register_algorithm('ACCOUNT', AlgorithmDefinition(prepare_account_source, AccountStrategy))
-register_algorithm('INDEX', AlgorithmDefinition(prepare_index_source, IndexStrategy))
-register_algorithm('COMPOSITE', AlgorithmDefinition(prepare_composite_source, CompositeStrategy))
+register_algorithm('ACCOUNT', AlgorithmDefinition(
+    prepare_account_source, AccountStrategy, diagnostics=ACCOUNT_DIAGNOSTICS))
+register_algorithm('INDEX', AlgorithmDefinition(
+    prepare_index_source, IndexStrategy, diagnostics=INDEX_DIAGNOSTICS))
+register_algorithm('COMPOSITE', AlgorithmDefinition(
+    prepare_composite_source, CompositeStrategy, diagnostics=COMPOSITE_DIAGNOSTICS))

@@ -17,8 +17,8 @@ from autorepeater.order_plan import (
 )
 from autorepeater.pass_planning import finalize_strategy_plan, prepare_strategy_context
 from autorepeater.strategy_contract import (
-    Strategy, iter_strategy_plan, iter_strategy_snapshot, validate_event_accounts,
-    validate_strategy,
+    Strategy, StrategyDiagnostics, iter_strategy_plan, iter_strategy_snapshot,
+    validate_event_accounts, validate_strategy,
 )
 from autorepeater.strategy_data import DataAccessError, StrategyData
 from autorepeater.valuation import Valuation
@@ -35,13 +35,16 @@ class AccountNotReadyError(Exception):
 class AutoRepeater:
     """Check strategy policy from neutral reads, then execute its bounded plan."""
 
+    # pylint: disable-next=too-many-arguments
     def __init__(self, strategy: Strategy, data: StrategyData, execution_data: ExecutionData,
-                 executor: OrderExecutor, *, market: ExecutionMarket | None = None) -> None:
+                 executor: OrderExecutor, *, market: ExecutionMarket | None = None,
+                 diagnostics: StrategyDiagnostics | None = None) -> None:
         self.strategy = validate_strategy(strategy)
         self.data = data
         self.execution_data = execution_data
         self.executor = executor
         self.market = market
+        self.diagnostics = diagnostics
         self.debug = False
 
     def set_debug(self, debug: bool) -> None:
@@ -119,15 +122,17 @@ class AutoRepeater:
             snapshot = consume_steps(
                 iter_strategy_snapshot(
                     self.strategy,
-                    self.data if valuation is None else valuation.strategy_data(self.data)),
+                    self.data if valuation is None else valuation.strategy_data(self.data),
+                    diagnostics=self.diagnostics),
                 reporting.emit_diagnostic)
             if valuation is not None:
                 # Source discovery extends the same rates without revaluing the destination.
                 destination = replace(destination, fx_snapshot=valuation.fx)
             context, unassigned = prepare_strategy_context(
                 self.strategy.allocation_profile(snapshot), destination)
-            plan = consume_steps(iter_strategy_plan(self.strategy, snapshot, context),
-                                 reporting.emit_diagnostic)
+            plan = consume_steps(iter_strategy_plan(
+                self.strategy, snapshot, context, diagnostics=self.diagnostics),
+                reporting.emit_diagnostic)
             plan, ownership, uids = finalize_strategy_plan(plan, context, unassigned, destination)
             rules = self.execution_data.get_trade_rules(dst_account_id, uids)
             ownership, money = prepare_order_preview(
