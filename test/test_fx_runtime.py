@@ -1,6 +1,7 @@
 """Real Runner/SDK-adapter multicurrency flow against strict offline broker doubles."""
 import inspect
 import json
+import logging
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal as D
@@ -9,7 +10,9 @@ from types import SimpleNamespace
 from unittest.mock import create_autospec, patch
 
 import pytest
-from t_tech.invest import schemas as sdk
+from grpc import StatusCode
+from t_tech.invest import RequestError, schemas as sdk
+from t_tech.invest.logging import Metadata
 from t_tech.invest.services import (
     InstrumentsService, MarketDataService, OperationsService, OrdersService,
 )
@@ -17,6 +20,11 @@ from t_tech.invest.services import (
 from autorepeater import runner as application
 from autorepeater.account_config import AccountConfig
 from autorepeater.account_strategy import AccountStrategy, PreparedAccountSource
+from autorepeater.execution import (
+    ExecutionReceipt, OrderExecutionError, confirmed_receipts_from_error,
+)
+from autorepeater.execution_data import ExecutionDataError
+from autorepeater.logging_config import LOGGER_NAME
 from autorepeater.strategy_contract import PreparedStrategy
 from autorepeater.order_execution import TInvestOrderExecutor
 from autorepeater.order_intent import OrderIntent
@@ -38,6 +46,11 @@ def quotation(amount):
 
 @pytest.fixture(name='sdk_runtime')
 def fixture_sdk_runtime():
+    """A fresh offline broker for each test pass."""
+    return make_sdk_runtime()
+
+
+def make_sdk_runtime():
     """Source, cash identity, nominal-percent bond and FX have independent observations."""
     client = SimpleNamespace(**{
         name: create_autospec(inspect.unwrap(service), instance=True, spec_set=True)
@@ -111,6 +124,7 @@ def fixture_sdk_runtime():
                 buy_money_amount=quotation(amount), buy_max_lots=maximum),
             sell_limits=sdk.SellLimitsView(sell_max_lots=10000))
 
+    client.orders.get_max_lots.__name__ = 'get_max_lots'
     client.orders.get_max_lots.side_effect = caps
 
     def submit(**kwargs):
@@ -138,15 +152,37 @@ def fixture_sdk_runtime():
     return client, state
 
 
+def prepared_sdk_strategy():
+    """Use the existing account strategy and the broker's synthetic source account."""
+    config = AccountConfig('synthetic', '0004', D('.1'), D('.01'))
+    return PreparedStrategy(
+        AccountStrategy, PreparedAccountSource('0004', config), 'synthetic')
+
+
+def reject_sdk_limits(client, state, uid, *, after_fx=False):
+    """Reject limits for one UID, optionally only after the FX fill is recorded."""
+    failure = RequestError(StatusCode.INTERNAL, '70001', Metadata(
+        'synthetic-limits-tracking', None, None, None, None))
+    caps = client.orders.get_max_lots.side_effect
+
+    def reject(*, request):
+        if request.instrument_id == uid and (not after_fx or ('submit', 'cny-rub') in state.events):
+            assert request.account_id == 'dst'
+            state.events.append(('caps', request.instrument_id))
+            raise failure
+        return caps(request=request)
+
+    client.orders.get_max_lots.side_effect = reject
+    return failure
+
+
 def launch(client, *, debug=False, params=None):
     """Use the actual public Runner without entering a real SDK Client."""
-    config = AccountConfig('synthetic', '0004', D('.1'), D('.01'))
-    prepared = PreparedStrategy(
-        AccountStrategy, PreparedAccountSource('0004', config), 'synthetic')
-    with patch.object(application.Runner, '_create_client', autospec=True) as connect:
+    with patch.object(application.Runner, '_create_client', autospec=True,
+                      spec_set=True) as connect:
         connect.return_value.__enter__.return_value = client
         with patch('autorepeater.repeater.reporting.print_rebalance_plan') as report:
-            application.Runner('synthetic', prepared, 'dst',
+            application.Runner('synthetic', prepared_sdk_strategy(), 'dst',
                                params if params is not None else
                                application.RunnerParams(debug)).run_sync()
     return report.call_args.args[0]
@@ -201,9 +237,7 @@ def test_launch_environment_selects_fx_pair_through_real_runner(
     pairs.insert(0, replace(pairs[0], uid='other-cny-rub'))
     monkeypatch.setenv('FX_PAIR_UIDS', json.dumps({'cny': 'cny-rub'}))
     monkeypatch.setenv('INVEST_TOKEN', 'offline-synthetic')
-    config = AccountConfig('synthetic', '0004', D('.1'), D('.01'))
-    prepared = PreparedStrategy(
-        AccountStrategy, PreparedAccountSource('0004', config), 'synthetic')
+    prepared = prepared_sdk_strategy()
     with patch.object(application.Runner, '_create_client', autospec=True,
                       spec_set=True) as connect:
         connect.return_value.__enter__.return_value = client
@@ -267,6 +301,71 @@ def test_public_runtime_bond_fx_then_native_buy_without_history_or_price(sdk_run
     client.orders.get_order_price.assert_not_called()
     client.operations.get_operations.assert_not_called()
     client.operations.get_operations_by_cursor.assert_not_called()
+
+
+def _assert_limits_context(caplog, uid):
+    records = [record for record in caplog.records
+               if getattr(record, 'event', None) == 'get_max_lots_failed']
+    record, = records
+    assert record.levelno == logging.ERROR
+    assert (record.api_method, record.instrument_uid, record.grpc_status) == (
+        'get_max_lots', uid, 'INTERNAL')
+    assert record.metadata_api_trade_available is True
+    assert record.status_api_trade_available is True
+    assert record.bestprice_order_available is True
+    return record
+
+
+@pytest.mark.parametrize(('uid', 'reason'), [
+    ('C', 'execution data read failed'), ('cny-rub', 'FX data read failed'),
+])
+def test_initial_limits_failure_stops_ready_pass(sdk_runtime, caplog, uid, reason):
+    """Either initial limits failure aborts before any order with the original SDK cause."""
+    client, state = sdk_runtime
+    failure = reject_sdk_limits(client, state, uid)
+    with pytest.raises(ExecutionDataError, match=f'^{reason}$') as stopped:
+        launch(client)
+    assert stopped.value.__cause__ is failure
+    attempts = [call.kwargs['request'].instrument_id
+                for call in client.orders.get_max_lots.call_args_list]
+    assert attempts == (['C'] if uid == 'C' else ['C', 'cny-rub'])
+    client.orders.post_order.assert_not_called()
+    _assert_limits_context(caplog, uid)
+
+
+@pytest.mark.parametrize('uid', ['C', 'cny-rub'])
+def test_refresh_limits_failure_retains_confirmed_fx_fill(sdk_runtime, caplog, uid):
+    """Fresh limits are mandatory after an FX fill, which survives either failure path."""
+    client, state = sdk_runtime
+    failure = reject_sdk_limits(client, state, uid, after_fx=True)
+    caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+    if uid == 'C':
+        with pytest.raises(OrderExecutionError, match='^execution refresh failed; stopping pass$'
+                           ) as stopped:
+            launch(client)
+        wrapped = stopped.value.__cause__
+        assert isinstance(wrapped, ExecutionDataError)
+        assert str(wrapped) == 'execution data read failed'
+        assert confirmed_receipts_from_error(stopped.value) == (
+            ExecutionReceipt('cny-rub', 'BUY', 'broker-cny-rub', 'FILL', 65, 65, {}),)
+    else:
+        with pytest.raises(ExecutionDataError, match='^FX data read failed$') as stopped:
+            launch(client)
+        wrapped = stopped.value
+    assert wrapped.__cause__ is failure
+    client.orders.post_order.assert_called_once()
+    order = client.orders.post_order.call_args.kwargs
+    assert (order['instrument_id'], order['quantity']) == ('cny-rub', 65)
+    assert state.cash == {'rub': D(219), 'cny': D(65)}
+    assert state.held == 0
+    assert state.events[state.events.index(('submit', 'cny-rub')):].count(('caps', uid)) == 1
+    context = _assert_limits_context(caplog, uid)
+    confirmed, = [record for record in caplog.records
+                  if record.getMessage().startswith('Confirmed order:')]
+    assert confirmed.getMessage() == (
+        'Confirmed order: uid=cny-rub side=BUY order_id=broker-cny-rub '
+        'status=FILL requested=65 executed=65')
+    assert caplog.records.index(confirmed) < caplog.records.index(context)
 
 
 @pytest.mark.parametrize('closed,debug', [(True, False), (False, True)])
