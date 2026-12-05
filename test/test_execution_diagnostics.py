@@ -14,6 +14,7 @@ from test.test_repeater_lifecycle import fixture_case, fixture_clock
 from test.test_runtime_policy import fixture_runtime
 from test.test_strategy_contract import EndOfTestStream, fixture_launch
 from test.test_order_plan import destination, leaf, rules
+from textwrap import indent
 from unittest.mock import call, create_autospec, patch
 
 import pytest
@@ -541,6 +542,95 @@ def _cloud_records(script):
     assert result.returncode == 0, result.stderr
     return [json.loads(line, parse_constant=_reject_json_constant)
             for line in result.stderr.splitlines()]
+
+
+def _limits_failure_script(uid, entrypoint):
+    return f'''
+import os
+from contextlib import nullcontext
+from unittest.mock import patch
+
+from autorepeater.runner import Runner
+from test.test_fx_runtime import make_sdk_runtime, prepared_sdk_strategy, reject_sdk_limits
+
+os.environ.update(LOG_LEVEL='INFO', FX_PAIR_UIDS='{{}}', INVEST_TOKEN='offline-synthetic')
+client, state = make_sdk_runtime()
+prepared = prepared_sdk_strategy()
+failure = reject_sdk_limits(client, state, {uid!r})
+with patch.object(Runner, '_create_client', autospec=True, spec_set=True,
+                  return_value=nullcontext(client)):
+{indent(entrypoint.strip(), '    ')}
+client.orders.post_order.assert_not_called()
+assert state.events.count(('caps', {uid!r})) == 1
+'''
+
+
+def test_cloud_get_max_lots_failure_stderr():
+    """The real handler propagates initial FX failure and emits correlatable JSON."""
+    records = _cloud_records(_limits_failure_script('cny-rub', '''
+from autorepeater import serverless
+from autorepeater.execution_data import ExecutionDataError
+
+with patch.object(serverless, 'prepare_strategy', autospec=True, spec_set=True,
+                  return_value=prepared):
+    try:
+        serverless.handler({'queryStringParameters': {
+            'algoritm': 'ACCOUNT', 'src': 'synthetic', 'dst': 'dst'}}, None)
+    except ExecutionDataError as stopped:
+        assert str(stopped) == 'FX data read failed'
+        assert stopped.__cause__ is failure
+    else:
+        raise AssertionError('expected FX GetMaxLots failure')
+'''))
+    context, = [record for record in records if record.get('event') == 'get_max_lots_failed']
+    detailed, = [record for record in records
+                 if record['message'].startswith('SDK request failed:')]
+    assert (context['level'], context['api_method'], context['instrument_uid'],
+            context['grpc_status']) == ('ERROR', 'get_max_lots', 'cny-rub', 'INTERNAL')
+    assert context['metadata_api_trade_available'] is True
+    assert context['status_api_trade_available'] is True
+    assert context['bestprice_order_available'] is True
+    assert context['tracking_id'] == detailed['tracking_id'] == 'synthetic-limits-tracking'
+    assert (detailed['api_method'], detailed['grpc_status'], detailed['sdk_details']) == (
+        'get_max_lots', 'INTERNAL', '70001')
+    assert 'dst' not in json.dumps(context)
+    assert not any(record['message'].startswith('Pass outcome:') for record in records)
+
+
+def test_cli_get_max_lots_failure_stderr():
+    """The CLI reports the security limits context and continues to its stream."""
+    script = _limits_failure_script('C', '''
+import sys
+import main
+from autorepeater.tinvest_strategy_data import TInvestStrategyData
+
+sys.argv = ['main.py', '--algoritm', 'ACCOUNT', '-s', 'synthetic', '-d', 'dst']
+end_of_stream = RuntimeError('controlled end of CLI stream')
+with (
+    patch.object(main, 'prepare_strategy', autospec=True, spec_set=True, return_value=prepared),
+    patch.object(TInvestStrategyData, 'position_events', autospec=True, spec_set=True,
+                 side_effect=end_of_stream) as events,
+):
+    try:
+        main.main()
+    except RuntimeError as stopped:
+        assert stopped is end_of_stream
+    else:
+        raise AssertionError('expected the CLI to subscribe after the first pass')
+    events.assert_called_once()
+''')
+    result = subprocess.run([sys.executable, '-c', script], check=False,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    context, = [line for line in result.stderr.splitlines() if 'Own limits request failed:' in line]
+    assert context.startswith('ERROR:tinkoffBot:')
+    assert 'method=get_max_lots instrument_uid=C ' in context
+    assert 'metadata_api_trade_available=True' in context
+    assert 'status_api_trade_available=True' in context
+    assert 'bestprice_order_available=True' in context
+    assert 'grpc_status=INTERNAL' in context
+    assert 'dst' not in context
+    assert 'Current pass stopped for destination dst: execution data read failed' in result.stderr
 
 
 @pytest.mark.parametrize('level', ['INFO', 'DEBUG'])

@@ -36,8 +36,7 @@ def instrument(**changes):
         **changes)
 
 
-@pytest.fixture(name='reads')
-def fixture_reads():
+def fx_sdk_reads():
     """All RPCs are spec-checked and data is populated with actual SDK dataclasses."""
     client = Mock(spec_set=['instruments', 'market_data', 'orders'])
     for name, service in [('instruments', InstrumentsService), ('market_data', MarketDataService),
@@ -56,6 +55,7 @@ def fixture_reads():
         bestprice_order_available_flag=True, market_order_available_flag=False,
         limit_order_available_flag=False,
         trading_status=sdk.SecurityTradingStatus.SECURITY_TRADING_STATUS_UNSPECIFIED)
+    client.orders.get_max_lots.__name__ = 'get_max_lots'
     client.orders.get_max_lots.return_value = sdk.GetMaxLotsResponse(
         currency='RUB', buy_limits=sdk.BuyLimitsView(
             buy_money_amount=quotation(24200, 1), buy_max_lots=2, buy_max_market_lots=0),
@@ -63,6 +63,12 @@ def fixture_reads():
         buy_margin_limits=sdk.BuyLimitsView(buy_max_lots=9000),
         sell_margin_limits=sdk.SellLimitsView(sell_max_lots=8000))
     return client, TInvestFxData(client, clock=lambda: NOW)
+
+
+@pytest.fixture(name='reads')
+def fixture_reads():
+    """Provide a fresh FX client for each test."""
+    return fx_sdk_reads()
 
 
 def test_sdk_identity_units_and_exact_rpc_boundary(reads):
@@ -181,7 +187,7 @@ def test_fx_samples_validation_clock_after_book_response(reads):
     assert TInvestFxData(client, clock=clock).get_quote(selected).received_time == NOW
 
 
-def test_rules_are_fresh_own_limits_and_explicit_permissions(reads):
+def test_rules_are_fresh_own_limits_and_explicit_permissions(reads, caplog):
     """No price/GetOrderPrice is necessary for BESTPRICE; neither margin cap is used."""
     client, adapter = reads
     selected = adapter.list_pairs()[0]
@@ -199,6 +205,13 @@ def test_rules_are_fresh_own_limits_and_explicit_permissions(reads):
     client.orders.get_max_lots.return_value.buy_limits.buy_max_lots = 0
     assert adapter.get_trade_rules('account', selected).buy_max_lots == 0
     assert client.orders.get_max_lots.call_count == 2
+    assert caps_failures(caplog) == []
+
+
+def caps_failures(caplog):
+    """Return the logged failures from reading broker order limits."""
+    return [record for record in caplog.records
+            if getattr(record, 'event', None) == 'get_max_lots_failed']
 
 
 @pytest.mark.parametrize('field', ['api_trade_available_flag', 'bestprice_order_available_flag'])
@@ -240,12 +253,13 @@ def test_rules_reject_bad_status(reads, field, value):
 @pytest.mark.parametrize('field,value', [
     ('currency', 'cny'), ('currency', None), ('buy_limits', None), ('sell_limits', None),
 ])
-def test_rules_reject_inconsistent_native_caps(reads, field, value):
+def test_rules_reject_inconsistent_native_caps(reads, caplog, field, value):
     """Own monetary limits must have the quote currency, not the purchased currency."""
     client, adapter = reads
     setattr(client.orders.get_max_lots.return_value, field, value)
     with pytest.raises(ValueError):
         adapter.get_trade_rules('account', adapter.list_pairs()[0])
+    assert caps_failures(caplog) == []
 
 
 @pytest.mark.parametrize('field,value', [
@@ -281,6 +295,8 @@ def test_transport_errors_have_safe_reason_and_preserved_cause(reads, method, ca
             adapter.get_trade_rules('account', selected)
     assert caught.value.__cause__ is error
     assert 'private' not in str(caught.value)
+    if method != 'caps':
+        assert caps_failures(caplog) == []
     full, = [record for record in caplog.records if hasattr(record, 'sdk_details')]
     assert full.sdk_details == error.details
     assert full.exc_info[1] is error

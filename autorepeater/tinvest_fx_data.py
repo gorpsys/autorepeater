@@ -15,6 +15,7 @@ from autorepeater.fx_diagnostics import (
 from autorepeater.market_diagnostics import (
     BookTiming, diagnostic_operation, measure_stage, warn_book_failure,
 )
+from autorepeater.tinvest_diagnostics import log_get_max_lots_failure
 from autorepeater.tinvest_validation import (
     sdk_bool as _bool, sdk_count as _count, sdk_text as _text,
 )
@@ -158,8 +159,16 @@ class TInvestFxData:
             raise ValueError('FX trading status UID mismatch')
         api = _bool(status.api_trade_available_flag, 'FX API permission')
         bestprice = _bool(status.bestprice_order_available_flag, 'FX BESTPRICE permission')
-        caps = _read(self._client.orders.get_max_lots,
-                     request=GetMaxLotsRequest(account_id=account_id, instrument_id=pair.uid))
+        try:
+            caps = _read(self._client.orders.get_max_lots,
+                         request=GetMaxLotsRequest(account_id=account_id, instrument_id=pair.uid))
+        except ExecutionDataError as error:
+            if isinstance(error.__cause__, RequestError):
+                log_get_max_lots_failure(
+                    error.__cause__, instrument_uid=pair.uid,
+                    metadata_api_trade_available=pair.api_trade_available,
+                    status_api_trade_available=api, bestprice_order_available=bestprice)
+            raise
         if currency_code(caps.currency) != pair.quote_currency:
             raise ValueError('FX own caps currency mismatch')
         if (not hasattr(caps.buy_limits, 'buy_money_amount')
