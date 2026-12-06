@@ -1,25 +1,28 @@
 """Execution reads use documented own limits, never estimated sale proceeds."""
 import inspect
 import logging
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from decimal import Decimal
-from types import SimpleNamespace
-from unittest.mock import Mock, call, create_autospec
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, call, create_autospec, patch
 
 import pytest
 from grpc import StatusCode
 from t_tech.invest import schemas as sdk
 from t_tech.invest import RequestError
+from t_tech.invest.logging import Metadata
 from t_tech.invest.services import MarketDataService, OperationsService, OrdersService
 
-from autorepeater import grpc_deadline, tinvest_requests
-from autorepeater.execution_data import AccountReadiness, ExecutionDataError
+from autorepeater import grpc_deadline, tinvest_execution_data, tinvest_fx_data, tinvest_requests
+from autorepeater.execution_data import AccountReadiness, ExecutionDataError, TradeRules
 from autorepeater.strategy_data import (
     DataAccessError, InstrumentInfo, InstrumentType, PortfolioEntry,
     PortfolioSnapshot, StrategyData,
 )
 from autorepeater.tinvest_execution_data import TInvestExecutionData
 from autorepeater.tinvest_strategy_data import TInvestStrategyData
+from .test_tinvest_fx_data import caps_failures, fx_sdk_reads
 
 D = Decimal
 
@@ -51,6 +54,7 @@ def fixture_reads():
         money=[money(120)], blocked=[money(0)], securities=[], futures=[], options=[],
         limits_loading_in_progress=False)
     client.orders.get_orders.return_value = sdk.GetOrdersResponse(orders=[])
+    client.orders.get_max_lots.__name__ = 'get_max_lots'
     client.orders.get_max_lots.return_value = sdk.GetMaxLotsResponse(
         currency='rub', buy_limits=sdk.BuyLimitsView(
             buy_money_amount=sdk.Quotation(units=75, nano=500000000),
@@ -385,7 +389,7 @@ def test_any_blocking_disables_availability(reads, guard, caplog):
     assert all(record.levelname == 'INFO' for record in caplog.records)
 
 
-def test_native_own_caps_not_market_or_margin_and_no_lot_multiplication(reads):
+def test_native_own_caps_not_market_or_margin_and_no_lot_multiplication(reads, caplog):
     """BESTPRICE permission and own caps are separate from market flags."""
     client, data, adapter = reads
     rules = adapter.get_trade_rules('account', ['uid', 'uid'])['uid']
@@ -399,6 +403,194 @@ def test_native_own_caps_not_market_or_margin_and_no_lot_multiplication(reads):
     data.get_instrument.assert_called_once_with('uid')
     client.market_data.get_trading_status.assert_called_once_with(instrument_id='uid')
     assert adapter.get_trade_rules('other', []) == {}
+    assert caps_failures(caplog) == []
+
+
+@dataclass(frozen=True)
+class CapsRead:
+    """Bind each SDK fixture to its ordinary adapter entry point."""
+
+    client: Mock
+    module: ModuleType
+    metadata_rpc: Mock
+    get_rules: Callable[[str], TradeRules]
+    buy_money_amount: Decimal
+
+
+@pytest.fixture(name='caps_read', params=['security', 'fx'])
+def fixture_caps_read(request, reads):
+    """Use the real SDK request types and both adapters' existing service specs."""
+
+    def prepare(*, uid='uid', metadata_api=True):
+        if request.param == 'security':
+            client, data, adapter = reads
+            data.get_instrument.return_value = replace(
+                data.get_instrument.return_value, uid=uid, api_trade_available=metadata_api)
+            case = CapsRead(client, tinvest_execution_data, data.get_instrument,
+                            lambda account: adapter.get_trade_rules(account, [uid])[uid], D('75.5'))
+        else:
+            client, adapter = fx_sdk_reads()
+            metadata_rpc = client.instruments.currencies
+            instruments = metadata_rpc.return_value.instruments
+            instruments[0] = replace(instruments[0], uid=uid, api_trade_available_flag=metadata_api)
+            pair = adapter.list_pairs()[0]
+            case = CapsRead(client, tinvest_fx_data, metadata_rpc,
+                            lambda account: adapter.get_trade_rules(account, pair),
+                            D('24200.000000001'))
+        client.market_data.get_trading_status.return_value.instrument_uid = uid
+        return case
+
+    return prepare
+
+
+def _assert_sdk_attempt(record, error):
+    assert (record.api_method, record.grpc_status, record.sdk_details, record.sdk_metadata) == (
+        'get_max_lots', error.code.name, error.details, str(error.metadata))
+    assert record.tracking_id == error.metadata.tracking_id
+    assert record.exc_info[1] is error
+    assert record.exc_info[2] is not None
+    assert 'Traceback (most recent call last)' in logging.Formatter().format(record)
+
+
+@pytest.mark.parametrize('disabled', [
+    'metadata_api_trade_available', 'status_api_trade_available', 'bestprice_order_available',
+])
+def test_caps_failure_records_independent_permissions(caps_read, caplog, disabled):
+    """Broker limits are requested even with an individual permission disabled."""
+    permissions = dict.fromkeys(
+        ('metadata_api_trade_available', 'status_api_trade_available', 'bestprice_order_available'),
+        True)
+    permissions[disabled] = False
+    case = caps_read(metadata_api=permissions['metadata_api_trade_available'])
+    status = case.client.market_data.get_trading_status.return_value
+    status.api_trade_available_flag = permissions['status_api_trade_available']
+    status.bestprice_order_available_flag = permissions['bestprice_order_available']
+    metadata = Metadata('server-tracking', '300', 7, 123456, 'server metadata')
+    error = RequestError(StatusCode.INTERNAL, '70001', metadata)
+    account = 'account-private-limits-marker'
+    rpc = case.client.orders.get_max_lots
+    rpc.side_effect = error
+    reason = ('FX data read failed' if case.module is tinvest_fx_data
+              else 'execution data read failed')
+
+    with pytest.raises(ExecutionDataError, match=f'^{reason}$') as caught:
+        case.get_rules(account)
+
+    assert caught.value.__cause__ is error
+    rpc.assert_called_once()
+    request = rpc.call_args.kwargs['request']
+    assert isinstance(request, sdk.GetMaxLotsRequest)
+    assert (request.account_id, request.instrument_id) == (account, 'uid')
+    record, = caps_failures(caplog)
+    assert record.levelno == logging.ERROR
+    assert {key: value for key, value in vars(record).items()
+            if key not in vars(logging.makeLogRecord({})) and key != 'message'} == {
+        'event': 'get_max_lots_failed', 'api_method': 'get_max_lots', 'instrument_uid': 'uid',
+        'grpc_status': 'INTERNAL', 'tracking_id': 'server-tracking', **permissions,
+    }
+    assert 'method=get_max_lots instrument_uid=uid' in record.getMessage()
+    assert 'grpc_status=INTERNAL' in record.getMessage()
+    assert all(f'{key}={value}' in record.getMessage() for key, value in permissions.items())
+    assert account not in caplog.text
+    assert 'GetMaxLotsRequest' not in record.getMessage()
+    detail, = [event for event in caplog.records if hasattr(event, 'sdk_details')]
+    _assert_sdk_attempt(detail, error)
+    assert detail.tracking_id == record.tracking_id
+
+
+@pytest.mark.parametrize('metadata', [
+    None, *[Metadata(value, None, None, None, None) for value in (None, '', 'tracking\nline', 42)],
+])
+def test_caps_failure_omits_unsafe_tracking(caps_read, caplog, metadata):
+    """Compact records use safe identifiers and gRPC enums only."""
+    case = caps_read(uid='uid!')
+    error = RequestError('non-enum-status', '70001', metadata)
+    case.client.orders.get_max_lots.side_effect = error
+
+    with pytest.raises(ExecutionDataError) as caught:
+        case.get_rules('account')
+
+    assert caught.value.__cause__ is error
+    record, = caps_failures(caplog)
+    assert record.instrument_uid == 'invalid'
+    assert record.grpc_status == 'UNKNOWN'
+    assert not hasattr(record, 'tracking_id')
+    assert 'uid!' not in record.getMessage()
+    detail, = [event for event in caplog.records if hasattr(event, 'sdk_details')]
+    assert detail.grpc_status == 'non-enum-status'
+    assert detail.sdk_metadata == str(metadata)
+    if metadata is None or metadata.tracking_id is None:
+        assert not hasattr(detail, 'tracking_id')
+    else:
+        assert detail.tracking_id == metadata.tracking_id
+
+
+@pytest.mark.parametrize('fails', [False, True])
+def test_caps_quota_retry_uses_terminal_context(caps_read, caplog, monkeypatch, fails):
+    """Only a final rejection supplies context after the quota wait."""
+    case = caps_read()
+    waits = []
+    monkeypatch.setattr(tinvest_requests.time, 'sleep', waits.append)
+    quota = RequestError(StatusCode.RESOURCE_EXHAUSTED, 'quota',
+                         Metadata('quota-tracking', None, None, None, None))
+    terminal = RequestError(StatusCode.INTERNAL, '70001',
+                            Metadata('terminal-tracking', None, None, None, None))
+    rpc = case.client.orders.get_max_lots
+    rpc.side_effect = [quota, terminal if fails else rpc.return_value]
+
+    if fails:
+        with pytest.raises(ExecutionDataError) as caught:
+            case.get_rules('account')
+        assert caught.value.__cause__ is terminal
+        record, = caps_failures(caplog)
+        assert (record.grpc_status, record.tracking_id) == ('INTERNAL', 'terminal-tracking')
+    else:
+        assert case.get_rules('account').buy_money_amount == case.buy_money_amount
+        assert caps_failures(caplog) == []
+
+    assert waits == [10]
+    request = rpc.call_args_list[0].kwargs['request']
+    assert rpc.call_args_list == [call(request=request)] * 2
+    assert rpc.call_args_list[1].kwargs['request'] is request
+    case.metadata_rpc.assert_called_once()
+    case.client.market_data.get_trading_status.assert_called_once_with(instrument_id='uid')
+    assert len(case.client.mock_calls) == (4 if case.module is tinvest_fx_data else 3)
+    details = [event for event in caplog.records if hasattr(event, 'sdk_details')]
+    for detail, error in zip(details, [quota, terminal] if fails else [quota], strict=True):
+        _assert_sdk_attempt(detail, error)
+
+
+@pytest.mark.parametrize('error_type,cause_type,status', [
+    (ExecutionDataError, RequestError, StatusCode.INTERNAL),
+    (ExecutionDataError, DataAccessError, None),
+    (TimeoutError, RequestError, StatusCode.RESOURCE_EXHAUSTED),
+    (RuntimeError, None, None),
+])
+def test_caps_read_boundary_preserves_error_identity(
+        caps_read, caplog, error_type, cause_type, status):
+    """Both adapters preserve the existing error and its cause."""
+    case = caps_read()
+    module_read = case.module._read  # pylint: disable=protected-access
+    if cause_type is RequestError:
+        cause = cause_type(status, '70001', None)
+    else:
+        cause = cause_type('other failure') if cause_type is not None else None
+    error = error_type('read failed')
+    error.__cause__ = cause
+
+    def read(method, **kwargs):
+        if method is case.client.orders.get_max_lots:
+            raise error
+        return module_read(method, **kwargs)
+
+    with patch.object(case.module, '_read', autospec=True, side_effect=read):
+        with pytest.raises(error_type) as caught:
+            case.get_rules('account')
+
+    assert caught.value is error
+    assert caught.value.__cause__ is cause
+    expected = int(error_type is ExecutionDataError and cause_type is RequestError)
+    assert len(caps_failures(caplog)) == expected
 
 
 @pytest.mark.parametrize('currency', ['RUB', 'Rub', 'rUb'])
@@ -471,6 +663,8 @@ def test_transport_errors_preserve_cause_without_retry(reads, operation, caplog)
             adapter.get_trade_rules('account', ['uid'])
     assert raised.value.__cause__ is error
     assert targets[operation].call_count == 1
+    if operation != 'caps':
+        assert caps_failures(caplog) == []
     client.orders.post_order.assert_not_called()
     full = [record for record in caplog.records if hasattr(record, 'sdk_details')]
     if isinstance(error, RequestError):
@@ -559,12 +753,13 @@ def test_invalid_status_fields(reads, field, value):
     ('currency', 'usd'), ('currency', ''), ('currency', None),
     ('buy_limits', None), ('sell_limits', None),
 ])
-def test_invalid_cap_currency_or_missing_own_limits(reads, field, value):
+def test_invalid_cap_currency_or_missing_own_limits(reads, caplog, field, value):
     """A currency mismatch or absent own limits cannot fall back to margin limits."""
     client, _, adapter = reads
     setattr(client.orders.get_max_lots.return_value, field, value)
     with pytest.raises(ValueError, match='currency' if field == 'currency' else 'own limits'):
         adapter.get_trade_rules('account', ['uid'])
+    assert caps_failures(caplog) == []
 
 
 @pytest.mark.parametrize('value', [None, sdk.Quotation(units=-1, nano=0),

@@ -368,17 +368,28 @@ def test_financial_read_after_ready_has_no_readiness_budget(case, clock):
     case.strategy.load_snapshot.assert_called_once_with(case.data)
 
 
-@pytest.mark.parametrize('invalid', ['empty', 'cash_floor'])
-def test_ready_still_validates_complete_plan_before_rules_or_effects(case, clock, invalid):
-    """Debug cannot turn an empty target or invalid money into a successful pass."""
+@pytest.mark.parametrize('invalid, message', [
+    ('empty', 'plan target must contain a positive quantity'),
+    ('cash_floor', 'cash_floor must not exceed budget'),
+])
+def test_ready_still_validates_complete_plan_before_rules_or_effects(
+        case, clock, invalid, message):
+    """Both invalid plans fail before reading security or FX rules in dry-run."""
     del clock
+    market, _, _ = runtime()
+    case.engine.market = market
+    case.execution.get_destination.side_effect = lambda _account_id, *, valuation: replace(
+        destination(), fx_snapshot=valuation.fx)
     plan = case.strategy.build_plan.return_value
     case.strategy.build_plan.return_value = (
         replace(plan, target=TargetPortfolio({}, {}, 'empty')) if invalid == 'empty'
         else replace(plan, cash_floor=D(101)))
-    with pytest.raises(ValueError):
+    with patch.object(market, 'funding_inputs', autospec=True, spec_set=True) as funding_inputs, \
+            pytest.raises(ValueError, match=message):
         case.engine.sync_accounts('dst')
+    case.strategy.build_plan.assert_called_once()
     case.execution.get_trade_rules.assert_not_called()
+    funding_inputs.assert_not_called()
     assert not case.executor.mock_calls
 
 
