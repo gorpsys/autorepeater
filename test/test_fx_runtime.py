@@ -303,7 +303,7 @@ def test_public_runtime_existing_native_cash_uses_iso_not_broker_rub_mark(sdk_ru
     {'total_order_amount': money('rub', '0'), 'executed_commission': money('rub', '0')},
 ])
 def test_public_runtime_incomplete_money_preserves_fill_but_defers_paper(sdk_runtime, changes):
-    """Bad monetary fields never invalidate/repair FILL identity or synthesize cash."""
+    """Bad monetary fields stop the pass without another position read."""
     client, state = sdk_runtime
     submit = client.orders.post_order.side_effect
 
@@ -318,7 +318,7 @@ def test_public_runtime_incomplete_money_preserves_fill_but_defers_paper(sdk_run
     client.orders.post_order.assert_called_once()
     assert state.held == 0
     assert state.cash == {'rub': D(219), 'cny': D(65)}
-    assert client.operations.get_positions.call_count == 3
+    assert client.operations.get_positions.call_count == 2
 
 
 def test_sdk_money_fields_are_optional_bounds_separate_from_receipt_identity():

@@ -100,7 +100,7 @@ def calculate_purchase_intents(strategy: StrategyPlan, snapshot: ExecutionSnapsh
                                marks: dict[str, Decimal], rules: dict[str, TradeRules],
                                money: dict[tuple[int, ...], Decimal]) -> tuple[OrderIntent, ...]:
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-    """Highest absolute reduction first, UID then path; no per-lot million loop."""
+    """Rank by absolute reduction and UID using the caller's spendable RUB snapshot."""
     ownership = {path: dict(values) for path, values in ownership.items()}
     money = dict(money)
     quantities = dict(snapshot.quantities)
