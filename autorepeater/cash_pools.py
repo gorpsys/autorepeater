@@ -339,7 +339,8 @@ def _cash_gaps(limits, balances, fx):
 
 
 def _allocate_share(amount, currency, gaps, fx, rub_caps):
-    caps = {path: native_allowance(cap, currency, fx) for path, cap in rub_caps.items()}
+    caps = {path: native_allowance(cap, currency, fx) if cap else ZERO
+            for path, cap in rub_caps.items()}
     if not any(caps.values()):
         return {}
     parts = allocate_money(amount, caps)

@@ -341,6 +341,21 @@ def test_unavailable_proof_currency_becomes_a_tail_without_needing_its_rate(avai
     assert result.tails == {(0, (), 'cny'): D(6)}
 
 
+@pytest.mark.parametrize('cash', [{'cny': D(6)}, {}])
+def test_sale_cash_needs_no_rate_when_no_owner_has_headroom(cash):
+    """Available CNY stays unassigned when no owner can take a credit."""
+    sale = CashProceeds({(): D(1)}, cash, 'cny')
+
+    result = cash_pools.reconcile_sale_cash(
+        leaf(), CashPools({(): {}}), {'cny': D(6)}, {(): D(0)}, FxSnapshot({}, NOW), [sale])
+
+    assert result.pools == CashPools({(): {}})
+    assert result.unassigned == {'cny': D(6)}
+    assert not result.sale_credits
+    assert not result.shared_cash
+    assert result.tails == ({(0, (), 'cny'): D(6)} if cash else {})
+
+
 @pytest.mark.parametrize('rub_cap', [None, D(100)])
 def test_retry_recomputes_the_exact_sale_queue_from_unchanged_pools(rub_cap):
     """Replaying or extending the input queue preserves each sale's identity."""
