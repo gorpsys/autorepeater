@@ -488,6 +488,9 @@ def test_caps_failure_records_independent_permissions(caps_read, caplog, disable
         'event': 'get_max_lots_failed', 'api_method': 'get_max_lots', 'instrument_uid': 'uid',
         'grpc_status': 'INTERNAL', 'tracking_id': 'server-tracking', **permissions,
     }
+    assert record.metadata_api_trade_available is permissions['metadata_api_trade_available']
+    assert record.status_api_trade_available is permissions['status_api_trade_available']
+    assert record.bestprice_order_available is permissions['bestprice_order_available']
     assert 'method=get_max_lots instrument_uid=uid' in record.getMessage()
     assert 'grpc_status=INTERNAL' in record.getMessage()
     assert all(f'{key}={value}' in record.getMessage() for key, value in permissions.items())
@@ -502,9 +505,9 @@ def test_caps_failure_records_independent_permissions(caps_read, caplog, disable
     None, *[Metadata(value, None, None, None, None) for value in (None, '', 'tracking\nline', 42)],
 ])
 def test_caps_failure_omits_unsafe_tracking(caps_read, caplog, metadata):
-    """Compact records use safe identifiers and gRPC enums only."""
-    case = caps_read(uid='uid!')
-    error = RequestError('non-enum-status', '70001', metadata)
+    """An INTERNAL rejection includes only a usable tracking ID in its context."""
+    case = caps_read()
+    error = RequestError(StatusCode.INTERNAL, '70001', metadata)
     case.client.orders.get_max_lots.side_effect = error
 
     with pytest.raises(ExecutionDataError) as caught:
@@ -512,17 +515,37 @@ def test_caps_failure_omits_unsafe_tracking(caps_read, caplog, metadata):
 
     assert caught.value.__cause__ is error
     record, = caps_failures(caplog)
-    assert record.instrument_uid == 'invalid'
-    assert record.grpc_status == 'UNKNOWN'
+    assert record.grpc_status == 'INTERNAL'
     assert not hasattr(record, 'tracking_id')
-    assert 'uid!' not in record.getMessage()
     detail, = [event for event in caplog.records if hasattr(event, 'sdk_details')]
-    assert detail.grpc_status == 'non-enum-status'
     assert detail.sdk_metadata == str(metadata)
     if metadata is None or metadata.tracking_id is None:
         assert not hasattr(detail, 'tracking_id')
     else:
         assert detail.tracking_id == metadata.tracking_id
+
+
+@pytest.mark.parametrize(('uid', 'status', 'expected'), [
+    ('uid!', StatusCode.INTERNAL, ('invalid', 'INTERNAL', 'INTERNAL')),
+    ('uid', 'non-enum-status', ('uid', 'UNKNOWN', 'non-enum-status')),
+])
+def test_caps_failure_normalizes_context(caps_read, caplog, uid, status, expected):
+    """A malformed UID or non-enum status is normalized independently of tracking."""
+    case = caps_read(uid=uid)
+    metadata = Metadata('server-tracking', None, None, None, None)
+    error = RequestError(status, '70001', metadata)
+    case.client.orders.get_max_lots.side_effect = error
+
+    with pytest.raises(ExecutionDataError) as caught:
+        case.get_rules('account')
+
+    assert caught.value.__cause__ is error
+    record, = caps_failures(caplog)
+    detail, = [event for event in caplog.records if hasattr(event, 'sdk_details')]
+    assert (record.instrument_uid, record.grpc_status, detail.grpc_status) == expected
+    assert f'instrument_uid={record.instrument_uid} ' in record.getMessage()
+    assert 'uid!' not in record.getMessage()
+    assert detail.tracking_id == record.tracking_id == metadata.tracking_id
 
 
 @pytest.mark.parametrize('fails', [False, True])
