@@ -15,7 +15,9 @@ import pytest
 from autorepeater import execution as execution_module
 from autorepeater import execution_market as market_module
 from autorepeater.cash_facts import MoneyAmount, SecurityQuote, SecurityQuoteUnit
-from autorepeater.cash_pools import CashPools, reconcile_sale_cash, split_cash
+from autorepeater.cash_pools import (
+    CashPools, reconcile_rub_sale_cash, reconcile_sale_cash, split_cash,
+)
 from autorepeater.execution import ExecutionState, OrderExecutionError, OrderExecutor, execute_plan
 from autorepeater.execution_data import ExecutionData, ExecutionDataError
 from autorepeater.execution_market import _Ledger, _exchange_cash, _sale_fee
@@ -582,15 +584,15 @@ def test_neutral_sale_reduces_old_assignments_and_does_not_restore_them_after_bu
     executor.submit_order.side_effect = lambda _account, intent: (
         fill if intent.side == 'SELL' else rub_receipt(intent))
 
-    with patch.object(execution_module, 'reconcile_sale_cash', autospec=True, spec_set=True,
-                      side_effect=reconcile_sale_cash) as allocate:
+    with patch.object(execution_module, 'reconcile_rub_sale_cash', autospec=True, spec_set=True,
+                      side_effect=reconcile_rub_sale_cash) as allocate:
         outcome = execute_plan('offline', plan, data, executor)
 
     allocate.assert_called_once()
     assert allocate.call_args.args[2] == sold.available_cash
-    pools = reconcile_sale_cash(*allocate.call_args.args, **allocate.call_args.kwargs)
-    assert pools.rub_projection == {(0,): D(30), (1,): D(10)}
-    assert not pools.has_new_credit
+    result = reconcile_rub_sale_cash(*allocate.call_args.args, **allocate.call_args.kwargs)
+    assert result.pools == CashPools({(0,): {'rub': D(30)}, (1,): {'rub': D(10)}})
+    assert not result.has_new_credit
     first = OrderIntent('A', 'BUY', 1, 1, {(0,): D(1)})
     second = OrderIntent('B', 'BUY', 1, 1, {(1,): D(1)})
     assert (outcome.state, outcome.stage, outcome.reason, outcome.receipts) == (

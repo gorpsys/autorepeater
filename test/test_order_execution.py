@@ -214,7 +214,7 @@ def test_sale_settlement_timeout_never_funds_buys(clock, caplog, blocked):
                                          else destination({'X': D(10)}))
     data.get_trade_rules.return_value = rules('X', 'Y', 'Z')
     with (caplog.at_level('INFO', logger='tinkoffBot'),
-          patch.object(execution_module, 'reconcile_sale_cash', autospec=True) as allocate):
+          patch.object(execution_module, 'reconcile_rub_sale_cash', autospec=True) as allocate):
         result = execute_plan('offline', sale_plan(), data, executor)
     allocate.assert_not_called()
     assert (result.state, result.stage, result.reason) == (
@@ -317,7 +317,7 @@ def test_pending_sale_timeout_stops_remaining_orders(clock, caplog):
     executor.get_order_state.return_value = pending
     data = create_autospec(ExecutionData, instance=True, spec_set=True)
     with (caplog.at_level('INFO', logger='tinkoffBot'), pytest.raises(OrderExecutionError),
-          patch.object(execution_module, 'reconcile_sale_cash', autospec=True) as allocate):
+          patch.object(execution_module, 'reconcile_rub_sale_cash', autospec=True) as allocate):
         execute_plan('offline', plan, data, executor)
     allocate.assert_not_called()
     assert not data.mock_calls
@@ -852,8 +852,8 @@ def test_rub_executor_passes_ordered_sale_facts_with_planned_currency(caplog):
     limits = rules('A', 'B', 'common', 'local')
     snapshot = replace(destination(cash='80'), available_cash={'rub': D(80), 'cny': D(6)})
     with (caplog.at_level('INFO', logger='tinkoffBot'),
-          patch.object(execution_module, 'reconcile_sale_cash', autospec=True, spec_set=True,
-                       side_effect=cash_pools.reconcile_sale_cash) as allocate):
+          patch.object(execution_module, 'reconcile_rub_sale_cash', autospec=True, spec_set=True,
+                       side_effect=cash_pools.reconcile_rub_sale_cash) as allocate):
         assert _confirmed_rub_money(plan, snapshot, limits, receipts) == {
             (0,): D(30), (1,): D(30)}
 
@@ -866,7 +866,8 @@ def test_rub_executor_passes_ordered_sale_facts_with_planned_currency(caplog):
     assert local.amount() == D(6)
     assert list(local.cash.items()) == [('rub', D(0)), ('cny', D(6))]
     assert receipts[1].cash == {'RUB': D(0), 'cNy': D(6)}
-    result = cash_pools.reconcile_sale_cash(*allocate.call_args.args, **allocate.call_args.kwargs)
+    result = cash_pools.reconcile_rub_sale_cash(
+        *allocate.call_args.args, **allocate.call_args.kwargs)
     assert result.pools.total('cny') == 0
     assert result.unassigned == {'rub': D(20), 'cny': D(6)}
     assert not result.unknown_restricted

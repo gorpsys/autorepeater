@@ -21,6 +21,14 @@ def _sale_credit_tree():
     return parent((leaf((0,)), leaf((1,))), unassigned={'common': D(1)})
 
 
+def _reconcile_rub_or_native(tree, initial, available, limits, sales, rub_cap):
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    if rub_cap is None:
+        return cash_pools.reconcile_sale_cash(tree, initial, available, limits, None, sales)
+    return cash_pools.reconcile_rub_sale_cash(
+        tree, initial, available, limits, sales, rub_cap=rub_cap)
+
+
 def _assert_sale_credit_amounts(result, origins):
     for index, pieces in enumerate(origins):
         (origin,) = pieces
@@ -57,8 +65,8 @@ def test_rub_and_native_sale_credits_apply_the_same_cash_limit_at_different_time
         origins = tuple(reversed(origins))
     proceeds = [CashProceeds(pieces, {'rub': D(100)}, 'rub') for pieces in origins]
     available = {'rub': D(cash_limit)}
-    rub = cash_pools.reconcile_sale_cash(
-        tree, starting, available, limits, None, proceeds, rub_cap=D(cash_limit))
+    rub = cash_pools.reconcile_rub_sale_cash(
+        tree, starting, available, limits, proceeds, rub_cap=D(cash_limit))
     native = cash_pools.reconcile_sale_cash(tree, starting, available, limits, None, proceeds)
 
     for result, expected in [(rub, rub_expected), (native, native_expected)]:
@@ -71,7 +79,7 @@ def test_rub_and_native_sale_credits_apply_the_same_cash_limit_at_different_time
                 if recipient == path)
         _assert_sale_credit_amounts(result, origins)
     if cash_limit == 200:
-        assert replace(rub, rub_projection=None) == native
+        assert rub == native
 
 
 @pytest.mark.parametrize('cash,native_cny', [
@@ -84,16 +92,15 @@ def test_shared_sale_cash_depends_on_the_expected_currency(cash, native_cny):
     proceeds = [CashProceeds({(): D(1)}, cash, 'cny')]
     available = {'rub': D(20), 'cny': D(10)}
     limits = dict.fromkeys(starting, D(100))
-    rub = cash_pools.reconcile_sale_cash(
-        tree, CashPools(starting), available, limits, None, proceeds, rub_cap=D(20))
+    rub = cash_pools.reconcile_rub_sale_cash(
+        tree, CashPools(starting), available, limits, proceeds, rub_cap=D(20))
     native = cash_pools.reconcile_sale_cash(
         tree, CashPools(starting), available, limits, market(cny_rate='10'), proceeds)
 
-    assert rub.rub_projection == dict.fromkeys(starting, D(0))
+    assert rub.pools == CashPools(starting)
     assert not rub.sale_credits and not rub.tails and not rub.shared_cash
     assert rub.unassigned == available
     assert not rub.unknown_restricted and not native.unknown_restricted
-    assert native.rub_projection is None
     for path in starting:
         assert native.pools.amount(path, 'rub') == 0
         assert native.pools.amount(path, 'cny') == D(native_cny)
@@ -111,6 +118,20 @@ def test_native_reconciles_a_smaller_snapshot_above_protected():
     assert not result.sale_credits and not result.tails and not result.shared_cash
 
 
+def test_zero_rub_cap_keeps_rub_proof_as_a_tail_without_crediting_foreign_cash():
+    """The RUB entry point still applies its policy when the cap is zero."""
+    available = {'rub': D(40), 'cny': D(6)}
+    sale = CashProceeds({(): D(1)}, available, 'cny')
+
+    result = cash_pools.reconcile_rub_sale_cash(
+        leaf(), CashPools({(): {}}), available, {(): D(100)}, [sale], rub_cap=D(0))
+
+    assert result.pools == CashPools({(): {}})
+    assert result.unassigned == available
+    assert result.tails == {(0, (), 'rub'): D(40)}
+    assert not result.has_new_credit
+
+
 @pytest.mark.parametrize('available,cap,initial_a,limit_a,expected', [
     (40, 100, 60, 100, (15, 5)),
     (60, 100, 60, 100, (30, 10)),
@@ -124,12 +145,10 @@ def test_rub_reconciles_once_with_leaf_caps_and_cash_after_protected(
     initial = CashPools({(0,): {'rub': D(initial_a)}, (1,): {'rub': D(20)}}, {'rub': D(20)})
     limits = {(0,): D(limit_a), (1,): D(100)}
     sales = [CashProceeds({(): D(1)}, {'rub': D(0)}, 'rub')]
-    result = cash_pools.reconcile_sale_cash(
-        _sale_credit_tree(), initial, {'rub': D(available)}, limits, None, sales, rub_cap=D(cap))
-    projected = dict(zip(limits, map(D, expected)))
-    assert result.rub_projection == projected
+    result = cash_pools.reconcile_rub_sale_cash(
+        _sale_credit_tree(), initial, {'rub': D(available)}, limits, sales, rub_cap=D(cap))
     assert result.pools == CashPools(
-        {path: {'rub': value} for path, value in projected.items()}, initial.protected)
+        {path: {'rub': D(value)} for path, value in zip(limits, expected)}, initial.protected)
     assert result.unassigned == {'rub': D(available - 20 - sum(expected))}
     assert not result.has_new_credit
 
@@ -152,12 +171,12 @@ def test_missing_physical_protected_cash_defers_reconciliation(rub_cap, foreign)
     """A missing protected currency prevents any credit and preserves the original balances."""
     initial = CashPools({(0,): {'rub': D(5)}, (1,): {}}, {'cny': D(2)})
     limits = {(0,): D(100), (1,): D(100)}
-    result = cash_pools.reconcile_sale_cash(
-        _sale_credit_tree(), initial, {'rub': D(200), **foreign}, limits, None,
-        [CashProceeds({(): D(1)}, {'rub': D(100)}, 'rub')], rub_cap=rub_cap)
+    result = _reconcile_rub_or_native(
+        _sale_credit_tree(), initial, {'rub': D(200), **foreign}, limits,
+        [CashProceeds({(): D(1)}, {'rub': D(100)}, 'rub')], rub_cap)
     assert not result.accepted and not result.has_new_credit
     assert result.pools == initial
-    assert result.unassigned is None and result.rub_projection is None
+    assert result.unassigned is None
     assert not result.tails and not result.unknown_restricted
 
 
@@ -175,10 +194,10 @@ def test_equivalent_sale_credits_keep_source_tails_and_unknown_currency():
         CashProceeds({(): D(1)}, None, 'rub'),
         CashProceeds({isolated: D(1)}, {'rub': D(0)}, 'cny'),
     ]
-    rub = cash_pools.reconcile_sale_cash(
-        tree, initial, available, limits, None, sales, rub_cap=D(130))
+    rub = cash_pools.reconcile_rub_sale_cash(
+        tree, initial, available, limits, sales, rub_cap=D(130))
     native = cash_pools.reconcile_sale_cash(tree, initial, available, limits, None, sales)
-    assert replace(rub, rub_projection=None) == native
+    assert rub == native
     assert native.accepted and native.unassigned == {'rub': D(10)}
     assert native.sale_credits == {(0, first, first, 'rub'): D(40),
                                    (0, first, second, 'rub'): D(20),
@@ -186,7 +205,9 @@ def test_equivalent_sale_credits_keep_source_tails_and_unknown_currency():
     assert native.tails == {(0, isolated, 'rub'): D(10)}
     assert not native.shared_cash and native.unknown_restricted == ((2, 'cny'),)
     assert native.pools.protected == initial.protected
-    assert rub.rub_projection == {first: D(60), second: D(30), isolated: D(30)}
+    assert rub.pools == CashPools(
+        {first: {'rub': D(60)}, second: {'rub': D(30)}, isolated: {'rub': D(30)}},
+        initial.protected)
 
 
 @pytest.mark.parametrize('rub_cap,expected,tails', [
@@ -198,8 +219,8 @@ def test_one_sale_with_two_restricted_shares_keeps_distinct_tails(rub_cap, expec
     starting = CashPools({(0,): {}, (1,): {}})
     limits = {(0,): D(60), (1,): D(60)}
     sales = [CashProceeds({(1,): D(1), (0,): D(1)}, {'rub': D(60)}, 'rub')]
-    result = cash_pools.reconcile_sale_cash(
-        _sale_credit_tree(), starting, {'rub': D(30)}, limits, None, sales, rub_cap=rub_cap)
+    result = _reconcile_rub_or_native(
+        _sale_credit_tree(), starting, {'rub': D(30)}, limits, sales, rub_cap)
     assert tuple(result.pools.amount(path, 'rub') for path in limits) == tuple(map(D, expected))
     assert result.tails == tails
     assert result.sale_credits == {(0, path, path, 'rub'): D(amount)
@@ -215,8 +236,8 @@ def test_final_rub_credit_split_preserves_original_caps_near_rounding(sale_count
     limits = {(index,): D('7.5') / recipient_count for index in range(recipient_count)}
     initial = CashPools({path: {} for path in limits})
     sales = [CashProceeds({(): D(1)}, {'rub': D('7.5') / sale_count}, 'rub')] * sale_count
-    result = cash_pools.reconcile_sale_cash(
-        tree, initial, {'rub': D('7.5')}, limits, None, sales, rub_cap=total)
+    result = cash_pools.reconcile_rub_sale_cash(
+        tree, initial, {'rub': D('7.5')}, limits, sales, rub_cap=total)
     assert len(result.sale_credits) == 5
     assert all(D(0) <= part <= D('1.5') for part in result.sale_credits.values())
     assert exact_sum(result.sale_credits.values()) == result.pools.total('rub') == total
@@ -232,8 +253,8 @@ def test_common_rub_residual_is_separate_from_confirmed_credit(known, rub_cap):
                         {'rub': D(10)})
     sales = [CashProceeds({(): D(1)}, {}, 'rub'),
              CashProceeds({(): D(1)}, {'rub': known}, 'rub')]
-    result = cash_pools.reconcile_sale_cash(
-        _sale_credit_tree(), initial, {'rub': D(100)}, limits, None, sales, rub_cap=rub_cap)
+    result = _reconcile_rub_or_native(
+        _sale_credit_tree(), initial, {'rub': D(100)}, limits, sales, rub_cap)
     assert result.pools == CashPools(
         {(0,): {'rub': D(60)}, (1,): {'rub': D(30)}}, initial.protected)
     assert result.unassigned == {'rub': D(0)}
@@ -302,8 +323,8 @@ def test_known_cash_credits_respect_fact_currency_order_and_recompute_residual_c
 
     proven = [CashProceeds({(): D(1)}, {'cny': D(10), 'rub': D(40)}, 'cny')]
     native = cash_pools.reconcile_sale_cash(leaf(), initial, available, limits, fx, proven)
-    rub = cash_pools.reconcile_sale_cash(
-        leaf(), initial, available, limits, None, proven, rub_cap=D(40))
+    rub = cash_pools.reconcile_rub_sale_cash(
+        leaf(), initial, available, limits, proven, rub_cap=D(40))
     assert native.pools == CashPools({(): {'cny': D(10)}})
     assert native.sale_credits == {(0, (), (), 'cny'): D(10)}
     assert native.tails == {(0, (), 'rub'): D(40)}
@@ -365,8 +386,8 @@ def test_retry_recomputes_the_exact_sale_queue_from_unchanged_pools(rub_cap):
     later = CashProceeds({(0,): D(1)}, {'rub': D(20)}, 'rub')
 
     def run(amount, queue):
-        return cash_pools.reconcile_sale_cash(
-            _sale_credit_tree(), initial, {'rub': D(amount)}, limits, None, queue, rub_cap=rub_cap)
+        return _reconcile_rub_or_native(
+            _sale_credit_tree(), initial, {'rub': D(amount)}, limits, queue, rub_cap)
 
     first = run(40, [earlier])
     retry = run(80, [earlier])
@@ -387,9 +408,9 @@ def test_equal_credit_weights_keep_the_residual_on_the_first_occurrence(rub_cap)
     initial = CashPools({path: {} for path in paths})
 
     def run(origins):
-        return cash_pools.reconcile_sale_cash(
-            tree, initial, {'rub': D(1)}, limits, None,
-            [CashProceeds(dict.fromkeys(origins, D(1)), {'rub': D(1)}, 'rub')], rub_cap=rub_cap)
+        return _reconcile_rub_or_native(
+            tree, initial, {'rub': D(1)}, limits,
+            [CashProceeds(dict.fromkeys(origins, D(1)), {'rub': D(1)}, 'rub')], rub_cap)
 
     result = run(paths)
     assert result == run(reversed(paths))
@@ -445,12 +466,11 @@ def test_rub_spending_limit_and_native_headroom_bound_the_same_proof_differently
     marks = {'X': D(720)}
     available = {'rub': D(280)}
     sales = [CashProceeds({(): D(1)}, {'rub': D(280)}, 'rub')]
-    rub = cash_pools.reconcile_sale_cash(
+    rub = cash_pools.reconcile_rub_sale_cash(
         tree, initial, available, cash_pools.spending_limits(tree, owned, marks),
-        None, sales, rub_cap=D(280))
+        sales, rub_cap=D(280))
     native = cash_pools.reconcile_sale_cash(
         tree, initial, available, cash_pools.cash_headroom(tree, owned, marks), None, sales)
-    assert rub.rub_projection == {(): D(180)}
     assert rub.pools == CashPools({(): {'rub': D(180)}})
     assert rub.unassigned == {'rub': D(100)} and rub.tails == {(0, (), 'rub'): D(100)}
     assert native.pools == CashPools({(): {'rub': D(280)}})
@@ -480,10 +500,10 @@ def test_rub_allocation_is_pure_and_reports_facts(
         proceeds = tuple(cash_pools.CashProceeds(
             pieces, None if amount is None else {'rub': amount}, 'rub')
                          for pieces, amount in sales)
-        result = cash_pools.reconcile_sale_cash(
-            tree, cash_pools.CashPools(balances), fresh, limits, None, proceeds,
+        result = cash_pools.reconcile_rub_sale_cash(
+            tree, cash_pools.CashPools(balances), fresh, limits, proceeds,
             rub_cap=D(available))
-    assert (tuple(result.rub_projection[path] for path in sorted(limits)),
+    assert (tuple(result.pools.amount(path, 'rub') for path in sorted(limits)),
             result.unknown_restricted, result.has_new_credit) == expected
     assert (tree, balances, fresh, limits, sales) == original
     assert not caplog.messages

@@ -247,7 +247,6 @@ class SaleCashResult:
     tails: Mapping[SaleShare, Decimal] = field(default_factory=dict)
     shared_cash: Mapping[OwnerCash, Decimal] = field(default_factory=dict)
     unknown_restricted: tuple[tuple[int, str], ...] = ()
-    rub_projection: Mapping[Path, Decimal] | None = None
 
     @property
     def accepted(self) -> bool:
@@ -263,66 +262,113 @@ class SaleCashResult:
 def reconcile_sale_cash(
         strategy: StrategyPlan, initial: CashPools, available: Mapping[str, Decimal],
         limits: Mapping[Path, Decimal], fx: FxSnapshot | None, sales: Sequence[CashProceeds],
-        *, rub_cap: Decimal | None = None,
 ) -> SaleCashResult:
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-    """Reconcile confirmed SELLs using original RUB limits and FX.
-
-    Native uses cash headroom and applies availability as each share is credited.
-    Passing the neutral RUB cap selects security spending limits, RUB credits only
-    and a final proportional cap on confirmed credits. Amounts are native units.
-    """
+    """Credit each native SELL share within fresh availability and original FX headroom."""
     available = freeze_money(available)
-    if any(amount > available.get(currency, ZERO)
-           for currency, amount in initial.protected.items()):
+    spendable = _spendable_cash(initial, available)
+    if spendable is None:
         return SaleCashResult(initial)
 
+    by_path = _sale_tree(strategy, initial, limits)
+    balances = _cash_balances(initial, limits)
+    _reconcile_balances(balances, spendable)
+    gaps = _cash_gaps(limits, balances, fx)
+    scopes, restricted, shared_currencies = _sale_permissions(sales, by_path, limits)
+    remaining = _cash_remaining(spendable, balances)
+    shares = _sale_shares(sales)
+    known = {}
+    for key, share in shares.items():
+        currency = key[2]
+        free = remaining.get(currency, ZERO)
+        credit = min(share, free)
+        if credit:
+            parts = _credit_parts(key, credit, scopes, gaps, fx)
+            known.update(parts)
+            remaining[currency] = difference(free, exact_sum(parts.values()))
+
+    tails = _apply_sale_credits(balances, known, shares)
+    shared = {}
+    if shared_currencies:
+        shared = _assign_shared_cash(
+            balances, _cash_gaps(limits, balances, fx), fx, remaining, shared_currencies)
+    pools = CashPools(balances, initial.protected)
+    return SaleCashResult(pools, pools.unassigned_cash(available), known, tails, shared, restricted)
+
+
+def reconcile_rub_sale_cash(
+        strategy: StrategyPlan, initial: CashPools, available: Mapping[str, Decimal],
+        limits: Mapping[Path, Decimal], sales: Sequence[CashProceeds], *, rub_cap: Decimal,
+) -> SaleCashResult:
+    # pylint: disable=too-many-arguments,too-many-locals
+    """Size RUB credits within owner spending limits, then cap them proportionally."""
+    available = freeze_money(available)
+    spendable = _spendable_cash(initial, available)
+    if spendable is None:
+        return SaleCashResult(initial)
+
+    by_path = _sale_tree(strategy, initial, limits)
+    spendable['rub'] = min(spendable.get('rub', ZERO), finite_decimal(rub_cap, 'RUB cash cap'))
+    balances = _cash_balances(initial, limits)
+    for path, money in balances.items():
+        if 'rub' in money:
+            money['rub'] = min(money['rub'], limits[path])
+    _reconcile_balances(balances, spendable)
+    gaps = _cash_gaps(limits, balances, None)
+    scopes, restricted, shared_currencies = _sale_permissions(sales, by_path, limits)
+    shares = _sale_shares(sales, currency='rub')
+    known = {}
+    for key, share in shares.items():
+        if share:
+            known.update(_credit_parts(key, share, scopes, gaps, None))
+    known = _limit_rub_credits(known, _cash_remaining(spendable, balances)['rub'])
+
+    tails = _apply_sale_credits(balances, known, shares)
+    shared = {}
+    if 'rub' in shared_currencies:
+        shared = _assign_shared_cash(
+            balances, _cash_gaps(limits, balances, None), None,
+            _cash_remaining(spendable, balances), {'rub'})
+    pools = CashPools(balances, initial.protected)
+    return SaleCashResult(pools, pools.unassigned_cash(available), known, tails, shared, restricted)
+
+
+def _spendable_cash(initial, available):
+    if any(amount > available.get(currency, ZERO)
+           for currency, amount in initial.protected.items()):
+        return None
+    return {currency: difference(amount, initial.protected.get(currency, ZERO))
+            for currency, amount in available.items()}
+
+
+def _sale_tree(strategy, initial, limits):
     by_path = {node.path: node for node in nodes(strategy)}
     if limits.keys() != {path for path, node in by_path.items() if not node.children}:
         raise ValueError('cash limits must cover all leaves')
     if initial.balances.keys() - limits.keys():
         raise ValueError('initial cash owner must be a leaf')
+    return by_path
 
-    spendable = {currency: difference(amount, initial.protected.get(currency, ZERO))
-                 for currency, amount in available.items()}
-    if rub_cap is not None:
-        spendable['rub'] = min(spendable.get('rub', ZERO),
-                               finite_decimal(rub_cap, 'RUB cash cap'))
-    balances = _reconcile_balances(initial, limits, spendable, rub_only=rub_cap is not None)
-    remaining = _cash_remaining(spendable, balances)
-    known, shares, restricted, shared_currencies = _sale_credits(
-        sales, by_path, _cash_gaps(limits, balances, fx), fx, remaining,
-        rub_only=rub_cap is not None)
 
+def _apply_sale_credits(balances, known, shares):
     credited_by_share: dict[SaleShare, Decimal] = {}
     for (index, origin, path, currency), amount in known.items():
         _add_cash(balances[path], currency, amount)
         _add_cash(credited_by_share, (index, origin, currency), amount)
-    tails = {key: difference(share, credited_by_share.get(key, ZERO))
-             for key, share in shares.items() if share > credited_by_share.get(key, ZERO)}
-    shared = {}
-    if shared_currencies:
-        shared = _assign_shared_cash(
-            balances, _cash_gaps(limits, balances, fx), fx,
-            _cash_remaining(spendable, balances), shared_currencies)
-
-    pools = CashPools(balances, initial.protected)
-    projection = None if rub_cap is None else {
-        path: money.get('rub', ZERO) for path, money in balances.items()}
-    return SaleCashResult(
-        pools, pools.unassigned_cash(available), known, tails, shared, restricted, projection)
+    return {key: difference(share, credited_by_share.get(key, ZERO))
+            for key, share in shares.items() if share > credited_by_share.get(key, ZERO)}
 
 
-def _reconcile_balances(initial, limits, spendable, *, rub_only):
-    balances = {path: dict(initial.balances.get(path, {})) for path in sorted(limits)}
+def _cash_balances(initial, limits):
+    return {path: dict(initial.balances.get(path, {})) for path in sorted(limits)}
+
+
+def _reconcile_balances(balances, spendable):
     currencies = dict.fromkeys(code for money in balances.values() for code in money)
     for code in currencies:
         existing = {path: money[code] for path, money in balances.items() if code in money}
-        if rub_only and code == 'rub':
-            existing = {path: min(amount, limits[path]) for path, amount in existing.items()}
         for path, amount in allocate_money(spendable.get(code, ZERO), existing).items():
             balances[path][code] = amount
-    return balances
 
 
 def _cash_remaining(spendable, balances):
@@ -354,39 +400,39 @@ def _add_cash(values, key, amount):
     values[key] = exact_sum((values.get(key, ZERO), amount))
 
 
-def _sale_credits(sales, by_path, gaps, fx, remaining, *, rub_only):
-    # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-    known, shares, restricted, shared_currencies = {}, {}, [], set()
-    all_paths = set(gaps)
+def _sale_permissions(sales, by_path, limits):
+    scopes, restricted, shared_currencies = [], [], set()
+    all_paths = set(limits)
     fully_shared = True
     for index, sale in enumerate(sales):
-        scopes = _sale_scopes(sale.pieces, by_path, gaps)
-        shared = all(scope == all_paths for scope in scopes.values())
+        allowed = _sale_scopes(sale.pieces, by_path, limits)
+        scopes.append(allowed)
+        shared = all(scope == all_paths for scope in allowed.values())
         fully_shared = fully_shared and shared
         if sale.amount() is None:
             if shared:
                 shared_currencies.add(sale.currency)
             else:
                 restricted.append((index, sale.currency))
-        for currency, amount in (sale.cash or {}).items():
-            if not amount or (rub_only and currency != 'rub'):
+    return scopes, tuple(restricted), shared_currencies if fully_shared else set()
+
+
+def _sale_shares(sales, *, currency=None) -> dict[SaleShare, Decimal]:
+    shares = {}
+    for index, sale in enumerate(sales):
+        for code, amount in (sale.cash or {}).items():
+            if not amount or (currency is not None and code != currency):
                 continue
             for origin, share in _split_proceeds(amount, sale.pieces).items():
-                shares[index, origin, currency] = share
-                free = remaining.get(currency, ZERO)
-                credit = share if rub_only else min(share, free)
-                if not credit:
-                    continue
-                parts = _allocate_share(
-                    credit, currency, gaps, fx, {path: gaps[path] for path in scopes[origin]})
-                known.update({(index, origin, path, currency): part
-                              for path, part in parts.items() if part})
-                if not rub_only:
-                    remaining[currency] = difference(free, exact_sum(parts.values()))
-    if rub_only:
-        known = _limit_rub_credits(known, remaining['rub'])
-        shared_currencies.intersection_update({'rub'})
-    return known, shares, tuple(restricted), shared_currencies if fully_shared else set()
+                shares[index, origin, code] = share
+    return shares
+
+
+def _credit_parts(key, amount, scopes, gaps, fx) -> dict[SaleCredit, Decimal]:
+    index, origin, currency = key
+    caps = {path: gaps[path] for path in scopes[index][origin]}
+    parts = _allocate_share(amount, currency, gaps, fx, caps)
+    return {(index, origin, path, currency): part for path, part in parts.items() if part}
 
 
 def _limit_rub_credits(known, remaining):

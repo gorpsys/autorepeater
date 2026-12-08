@@ -11,7 +11,7 @@ from typing import Protocol
 from autorepeater import reporting
 from autorepeater.cash_facts import OrderAmounts, currency_code
 from autorepeater.cash_pools import (
-    CashPools, CashProceeds, cash_bound, freeze_money, reconcile_sale_cash, spending_limits,
+    CashPools, CashProceeds, cash_bound, freeze_money, reconcile_rub_sale_cash, spending_limits,
 )
 from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.execution_data import (
@@ -263,15 +263,15 @@ def _log_restricted_sales(plan: OrderPlan, restricted: Sequence[tuple[int, str]]
 def _fresh_money(plan: OrderPlan, ownership: dict[tuple[int, ...], dict[str, Decimal]],
                  snapshot: ExecutionSnapshot, rules: dict[str, TradeRules],
                  sales: Sequence[CashProceeds]) -> dict[tuple[int, ...], Decimal]:
-    result = reconcile_sale_cash(
+    result = reconcile_rub_sale_cash(
         plan.strategy, CashPools({path: {'rub': amount} for path, amount in plan.money.items()}),
-        snapshot.available_cash, spending_limits(plan.strategy, ownership, plan.marks), None,
+        snapshot.available_cash, spending_limits(plan.strategy, ownership, plan.marks),
         sales, rub_cap=cash_bound(snapshot, rules))
     _log_restricted_sales(plan, result.unknown_restricted)
     if sales and not result.has_new_credit:
         LOGGER.info('Defer scoped purchases: fresh availability has no permitted funded lot')
-    assert result.rub_projection is not None
-    return dict(result.rub_projection)
+    assert result.accepted
+    return {path: result.pools.amount(path, 'rub') for path in result.pools.balances}
 
 
 def _positions_match(snapshot: ExecutionSnapshot,
