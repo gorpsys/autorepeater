@@ -51,7 +51,10 @@ git diff --check
 
 Использовать существующий CI, PR и цель make claude-yandex-archive
 (build/yandex-function.zip). Защита master требует Lint, Offline checks,
-Sandbox E2E для нужного SHA. Деплой проверяется read-only чтением версии функции.
+Sandbox E2E для текущего SHA ветки PR. Мерж в master разрешён только после
+успеха всех трёх обязательных проверок на этом SHA. Каждый новый коммит
+требует нового успешного Sandbox E2E.
+Деплой проверяется read-only чтением версии функции.
 Детали OIDC, yc, runtime SA/Lockbox и ресурсов — в [контракте деплоя](docs/agents/deployment.md).
 Результаты деплоя и границы связанных выпусков записывать в
 [историю версий](docs/history/versioning.md), не в README приложения.
