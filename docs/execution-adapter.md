@@ -534,6 +534,32 @@ Existing diagnostic_text strings remain in own DTOs; full event/fallback text
 moves to DEBUG while compact financial facts remain at their usual levels.
 Machine evidence keeps its existing compact filters and schemas.
 
+When `GetMaxLots` ends in an SDK `RequestError`, the execution and FX adapters
+add one `ERROR` record with the context of the failed own-limits read. This
+applies to both initial and refreshed rules. The context comes from data
+already loaded for the call. The adapter re-raises the original
+`ExecutionDataError` with its original `RequestError` cause.
+
+The cloud JSON record has these application fields.
+
+- `event` is `get_max_lots_failed` and `api_method` is `get_max_lots`.
+- `instrument_uid` is the requested UID, with `invalid` for an unsafe UID.
+- `metadata_api_trade_available` is the API trading flag from instrument
+  metadata. `status_api_trade_available` and `bestprice_order_available` are
+  the API trading and BESTPRICE flags from the trading status. All three are
+  independent booleans.
+- `grpc_status` is the SDK gRPC status name, with `UNKNOWN` if the error code
+  is outside the gRPC `StatusCode` enum.
+- `tracking_id` is present only for a nonempty SDK `Metadata.tracking_id` that
+  passes `safe_symbol`. Its original value links the context to the detailed
+  `SDK request failed` record and traceback for the terminal attempt.
+
+The CLI text includes the method, UID, flags and status. The adapter builds
+the record from the fields above, keeping account IDs and raw requests out of
+the event. Successful reads, intermediate quota retries, status read failures,
+invalid limit responses, programming errors and a retry deadline reported as
+`TimeoutError` do not emit this event.
+
 `LOG_LEVEL` accepts INFO (default) or DEBUG, case-insensitively with surrounding
 whitespace stripped; empty/other values fail configuration before Client.
 The CLI and cloud entrypoints configure logging. Direct Runner callers configure

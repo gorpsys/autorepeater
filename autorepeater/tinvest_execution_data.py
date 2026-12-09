@@ -10,6 +10,7 @@ from autorepeater.grpc_deadline import read_deadline, remaining_read_timeout
 from autorepeater.logging_config import logger as LOGGER
 from autorepeater.money import format_decimal, format_decimal_map
 from autorepeater.strategy_data import DataAccessError, InstrumentType
+from autorepeater.tinvest_diagnostics import log_get_max_lots_failure
 from autorepeater.tinvest_requests import call_api
 from autorepeater.tinvest_values import decimal_value
 from autorepeater.tinvest_validation import (
@@ -208,8 +209,16 @@ class TInvestExecutionData:
                         f'instrument {uid}.api_trade_available_flag')
             bestprice = _bool(status.bestprice_order_available_flag,
                               f'instrument {uid}.bestprice_order_available_flag')
-            caps = _read(self._client.orders.get_max_lots,
-                         request=GetMaxLotsRequest(account_id=account_id, instrument_id=uid))
+            try:
+                caps = _read(self._client.orders.get_max_lots,
+                             request=GetMaxLotsRequest(account_id=account_id, instrument_id=uid))
+            except ExecutionDataError as error:
+                if isinstance(error.__cause__, RequestError):
+                    log_get_max_lots_failure(
+                        error.__cause__, instrument_uid=uid,
+                        metadata_api_trade_available=metadata_api,
+                        status_api_trade_available=api, bestprice_order_available=bestprice)
+                raise
             caps_currency = _text(caps.currency, f'instrument {uid}.GetMaxLots.currency')
             if caps_currency.lower() != currency.lower():
                 raise ValueError(f'instrument {uid}: currency mismatch: '
