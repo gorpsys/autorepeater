@@ -6,15 +6,17 @@ from decimal import Decimal
 from time import monotonic, sleep
 
 from autorepeater import reporting
-from autorepeater.cash_facts import MoneyAmount, currency_code, order_cash_bound
+from autorepeater.cash_facts import (
+    MoneyAmount, confirmed_order_commission, currency_code, order_cash_bound,
+)
 from autorepeater.cash_pools import (
-    CashPools, CashProceeds, cash_headroom, credit_cash_pools, native_allowance,
-    spending_limits, split_cash,
+    CashPools, cash_headroom, native_allowance, reconcile_sale_cash, spending_limits, split_cash,
 )
 from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.execution import (
     ExecutionOutcome, _PassReceipts, _buy_snapshot_blocker, _finished_outcome, _fresh,
-    _positions_match, _record_confirmed_receipts, _submit, ready_with_diagnostics,
+    _log_restricted_sales, _positions_match, _record_confirmed_receipts, _sale_currencies,
+    _sale_proceeds, _submit, ready_with_diagnostics,
 )
 from autorepeater.execution_data import ExecutionData
 from autorepeater.fx import FxSnapshot, select_direct_pair, validate_pair_uids
@@ -171,12 +173,13 @@ class ExecutionMarket:
                 validate_intent(intent)
             if not ready_with_diagnostics(plan.snapshot):
                 return ExecutionOutcome.stopped('before_sales', 'snapshot_not_ready')
+            currencies = _sale_currencies(plan)
             if not plan.sells and not plan.funding.demands:
                 # Valuation freshness remains independent of trading availability.
                 self._fresh_inputs(account_id, value, sorted(plan.rules), trading=False)
                 return _finished_outcome(plan, plan.ownership, plan.rules, (), native=True)
             return _ExecutionPass(
-                self, account_id, plan, data, executor, value, pass_receipts).run()
+                self, account_id, plan, data, executor, value, pass_receipts).run(currencies)
 
 
 @dataclass
@@ -238,12 +241,12 @@ class _ExecutionPass:  # pylint: disable=too-many-instance-attributes
                 return False
             sleep(min(SETTLEMENT_RETRY_INTERVAL, remaining))
 
-    def run(self) -> ExecutionOutcome:
+    def run(self, sale_currencies: tuple[str, ...]) -> ExecutionOutcome:
         """All-currency preflight precedes even the first independent RUB sale."""
         try:
             if not self._preflight():
                 return self._stopped('before_sales', 'fx_trading_unavailable')
-            if (outcome := self._sales()) is not None:
+            if (outcome := self._sales(sale_currencies)) is not None:
                 return outcome
             self.ledger.limits = spending_limits(
                 self.plan.strategy, self.ledger.ownership, self.plan.marks)
@@ -290,7 +293,7 @@ class _ExecutionPass:  # pylint: disable=too-many-instance-attributes
             return self._stopped('before_buys', 'fx_trading_unavailable')
         return None
 
-    def _sales(self) -> ExecutionOutcome | None:
+    def _sales(self, currencies: tuple[str, ...]) -> ExecutionOutcome | None:
         for intent in self.plan.sells:
             if not self._preflight():
                 return self._stopped('sales', 'fx_trading_unavailable')
@@ -307,8 +310,8 @@ class _ExecutionPass:  # pylint: disable=too-many-instance-attributes
             if not _sale_fee(self.ledger, intent, receipt):
                 return self._stopped('after_sales', 'cash_attribution_unavailable')
             self._market_refresh()
-        if self.plan.sells and not _credit_sales(
-                self.plan, self.ledger, self.receipts, self.snapshot):
+        sales = _sale_proceeds(self.plan, self.receipts, currencies)
+        if sales and not _credit_sales(self.plan, self.ledger, sales, self.snapshot):
             return self._stopped('after_sales', 'cash_unavailable')
         return None
 
@@ -335,7 +338,6 @@ class _ExecutionPass:  # pylint: disable=too-many-instance-attributes
         if not _exchange_cash(self.ledger, exchange, receipt, self.fx):
             self.terminal_reason = 'fx_cash_attribution_unavailable'
             logger.info('Defer FX dependencies: cash attribution unavailable')
-            self._settled()
             return self._stopped('after_exchange', 'cash_attribution_unavailable')
         currency = next(code for code, quote in self.fx.quotes.items()
                         if quote.pair.uid == intent.uid) if intent.side == 'BUY' else 'rub'
@@ -426,24 +428,28 @@ def _purchase_cash(ledger, intent, receipt, marks, settlement):
 
 
 def _sale_fee(ledger, intent, receipt):
-    if not receipt.cash and receipt.amounts is not None:
-        fee = receipt.amounts.executed_commission
-        if fee is not None and fee.amount >= 0:
-            debits = {path: {fee.currency: min(amount, ledger.cash.amount(path, fee.currency))}
-                      for path, amount in _split_amount(fee.amount, intent.pieces).items()}
-            return ledger.change(debits, {})
-    return True
+    if receipt.cash:
+        return True
+    fee = confirmed_order_commission(receipt)
+    if fee is None or fee.amount <= 0:
+        return True
+    debits = {}
+    for path, amount in _split_amount(fee.amount, intent.pieces).items():
+        debit = min(amount, ledger.cash.amount(path, fee.currency))
+        if debit:
+            debits[path] = {fee.currency: debit}
+    return ledger.change(debits, {}) if debits else True
 
 
-def _credit_sales(plan, ledger, receipts, snapshot):
-    if not ledger.fits(snapshot):
-        return False
-    ledger.cash = credit_cash_pools(
+def _credit_sales(plan, ledger, sales, snapshot):
+    result = reconcile_sale_cash(
         plan.strategy, ledger.cash, snapshot.available_cash,
         cash_headroom(plan.strategy, ledger.ownership, plan.marks), plan.snapshot.fx_snapshot,
-        [CashProceeds(intent.pieces, receipt.cash or None)
-         for intent, receipt in zip(plan.sells, receipts)])
-    return True
+        sales)
+    _log_restricted_sales(plan, result.unknown_restricted)
+    if result.accepted:
+        ledger.cash = result.pools
+    return result.accepted
 
 
 def _sale_allowed(intent, snapshot, own, initial):

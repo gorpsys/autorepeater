@@ -124,7 +124,10 @@ def test_confirmed_money_is_bound_and_commission_not_fabricated_cash(
     result = replace(result, amounts=replace(result.amounts, fee_inclusion=inclusion))
     executor.submit_order.return_value = result
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        assert _submit('dst', intent, executor) is result
+        confirmed = _submit('dst', intent, executor)
+    assert confirmed == result and confirmed.amounts == result.amounts
+    if side == 'SELL':
+        assert confirmed.cash is not result.cash
     messages = '\n'.join(caplog.messages)
     amount = '60.0' if inclusion == FeeInclusion.INCLUDED else (
         '60.5' if side == 'BUY' else '59.5')

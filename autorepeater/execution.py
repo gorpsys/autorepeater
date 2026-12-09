@@ -1,7 +1,7 @@
 """Neutral receipts and one-pass execution, without SDK dependencies."""
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import StrEnum
 import logging
@@ -9,12 +9,15 @@ from time import monotonic, sleep
 from typing import Protocol
 
 from autorepeater import reporting
-from autorepeater.cash_facts import OrderAmounts
-from autorepeater.cash_pools import allocate_rub_after_sales, cash_bound
+from autorepeater.cash_facts import OrderAmounts, currency_code
+from autorepeater.cash_pools import (
+    CashPools, CashProceeds, cash_bound, freeze_money, reconcile_rub_sale_cash, spending_limits,
+)
 from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.execution_data import (
     ExecutionData, ExecutionDataError, ExecutionSnapshot, TradeRules,
 )
+from autorepeater.market_diagnostics import safe_symbol
 from autorepeater.money import format_decimal, format_decimal_map
 from autorepeater.order_intent import OrderIntent, validate_intent
 from autorepeater.order_plan import OrderPlan, snapshot_deferral, validate_rules
@@ -189,6 +192,10 @@ def _submit(account_id: str, intent: OrderIntent, executor: OrderExecutor, *,
         raise OrderExecutionError('order not fully confirmed; stopping pass')
     try:
         validate_map(receipt.cash, 'receipt cash')
+        if intent.side == 'SELL':
+            cash = receipt.cash.copy()
+            freeze_money(cash)
+            receipt = replace(receipt, cash=cash)
     except ValueError as error:
         LOGGER.error('Stopping pass: invalid confirmed cash UID %s', intent.uid)
         raise OrderExecutionError('invalid receipt cash; stopping pass') from error
@@ -229,20 +236,42 @@ def _fresh(account_id: str, data: ExecutionData, uids: Sequence[str], *, valuati
     return snapshot, rules
 
 
+def _sale_currencies(plan: OrderPlan) -> tuple[str, ...]:
+    """Resolve each SELL's settlement currency from the plan before submitting."""
+    currencies = []
+    for intent in plan.sells:
+        rule = plan.rules.get(intent.uid)
+        if rule is None:
+            raise ValueError('missing settlement currency for planned SELL')
+        currencies.append(currency_code(rule.currency))
+    return tuple(currencies)
+
+
+def _sale_proceeds(plan: OrderPlan, receipts: Sequence[ExecutionReceipt], currencies: Sequence[str]
+                   ) -> tuple[CashProceeds, ...]:
+    """Build cash facts from confirmed receipts and fixed settlement currencies."""
+    return tuple(CashProceeds(intent.pieces, receipt.cash, currency)
+                 for intent, receipt, currency in zip(plan.sells, receipts, currencies))
+
+
+def _log_restricted_sales(plan: OrderPlan, restricted: Sequence[tuple[int, str]]) -> None:
+    for index, currency in restricted:
+        LOGGER.info('Defer scoped purchases: sale cash attribution unavailable UID %s '
+                    'expected_currency=%s', safe_symbol(plan.sells[index].uid), currency)
+
+
 def _fresh_money(plan: OrderPlan, ownership: dict[tuple[int, ...], dict[str, Decimal]],
                  snapshot: ExecutionSnapshot, rules: dict[str, TradeRules],
-                 receipts: Sequence[ExecutionReceipt]) -> dict[tuple[int, ...], Decimal]:
-    sales = tuple((intent.pieces, receipt.cash.get('rub'))
-                  for intent, receipt in zip(plan.sells, receipts))
-    money, restricted, no_credit = allocate_rub_after_sales(
-        plan.strategy, ownership, plan.marks, plan.money,
-        cash_bound(snapshot, rules), sales)
-    for index in restricted:
-        LOGGER.info('Defer scoped purchases: sale cash attribution unavailable UID %s',
-                    plan.sells[index].uid)
-    if no_credit:
+                 sales: Sequence[CashProceeds]) -> dict[tuple[int, ...], Decimal]:
+    result = reconcile_rub_sale_cash(
+        plan.strategy, CashPools({path: {'rub': amount} for path, amount in plan.money.items()}),
+        snapshot.available_cash, spending_limits(plan.strategy, ownership, plan.marks),
+        sales, rub_cap=cash_bound(snapshot, rules))
+    _log_restricted_sales(plan, result.unknown_restricted)
+    if sales and not result.has_new_credit:
         LOGGER.info('Defer scoped purchases: fresh availability has no permitted funded lot')
-    return money
+    assert result.accepted
+    return {path: result.pools.amount(path, 'rub') for path in result.pools.balances}
 
 
 def _positions_match(snapshot: ExecutionSnapshot,
@@ -333,6 +362,7 @@ def _execute_plan(account_id: str, plan: OrderPlan, data: ExecutionData,
     if not ready_with_diagnostics(plan.snapshot, stage='before_sales'):
         outcome = ExecutionOutcome.stopped('before_sales', 'snapshot_not_ready')
         return _execution_result(plan, outcome)
+    currencies = _sale_currencies(plan)
     receipts = pass_receipts.accepted
     ownership = {path: dict(values) for path, values in plan.ownership.items()}
     for intent in plan.sells:
@@ -344,10 +374,12 @@ def _execute_plan(account_id: str, plan: OrderPlan, data: ExecutionData,
                        else _wait_for_settlement(account_id, data, uids, ownership, 'after_sales'))
     reason = _buy_snapshot_blocker(snapshot, ownership)
     if reason is not None:
-        outcome = (ExecutionOutcome.stopped('after_sales', 'settlement_timeout', receipts)
-                   if plan.sells else ExecutionOutcome.stopped('before_buys', reason))
+        stage = 'after_sales' if plan.sells else 'before_buys'
+        reason = 'settlement_timeout' if plan.sells else reason
+        outcome = ExecutionOutcome.stopped(stage, reason, receipts)
         return _execution_result(plan, outcome, log_stage='before_buys')
-    money = _fresh_money(plan, ownership, snapshot, rules, receipts)
+    sales = _sale_proceeds(plan, receipts, currencies)
+    money = _fresh_money(plan, ownership, snapshot, rules, sales)
     buys = consume_steps(
         purchase_intent_steps(plan.strategy, snapshot, ownership, plan.marks, rules, money),
         reporting.emit_diagnostic)

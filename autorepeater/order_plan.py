@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from typing import Literal
 
-from autorepeater.cash_pools import allocate_money, cash_bound, spending_limits
+from autorepeater.cash_pools import initial_rub_cash_pools, spending_limits
 from autorepeater.diagnostic_facts import (
     Fact, SaleDeferred, SnapshotDeferred, consume_steps, preserve_step_stop,
 )
@@ -254,8 +254,8 @@ def prepare_order_preview(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
             for uid, quantity in node.unassigned.items():
                 area.setdefault(uid, quantity)
     _validate_inputs(strategy, snapshot, ownership, marks, rules)
-    money = allocate_money(cash_bound(snapshot, rules),
-                           spending_limits(strategy, ownership, marks))
+    cash = initial_rub_cash_pools(snapshot, rules, spending_limits(strategy, ownership, marks))
+    money = {path: amounts['rub'] for path, amounts in cash.balances.items()}
     return ownership, money
 
 

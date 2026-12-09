@@ -5,7 +5,7 @@ from decimal import Decimal, ROUND_FLOOR, localcontext
 from fractions import Fraction
 from types import MappingProxyType
 
-from autorepeater.cash_facts import MoneyAmount, currency_code
+from autorepeater.cash_facts import currency_code
 from autorepeater.execution_data import ExecutionSnapshot, TradeRules
 from autorepeater.fx import FxSnapshot
 from autorepeater.strategy_allocation import proportional_split
@@ -32,8 +32,7 @@ def spending_limits(strategy: StrategyPlan, ownership: Mapping[Path, Mapping[str
     """Potential monetary gaps are caps, never presumed cash or sale proceeds."""
     result = {}
     for path, node in leaves(strategy).items():
-        value = exact_sum(exact_product(quantity, marks[uid])
-                          for uid, quantity in ownership[path].items())
+        value = _owned_rub_value(ownership[path], marks)
         result[path] = max(ZERO, difference(difference(node.budget, node.cash_floor), value))
     return result
 
@@ -78,12 +77,20 @@ def _finite_cash_share(ratio: Fraction) -> Decimal | None:
     return Decimal(f'{units}e-{scale}')
 
 
-def native_allowance(amount: Decimal, currency: str, fx: FxSnapshot) -> Decimal:
+def native_allowance(amount: Decimal, currency: str, fx: FxSnapshot | None) -> Decimal:
     """Round a RUB allowance down in native units; never manufacture extra reserve."""
     if currency == 'rub':
         return amount
     with localcontext(prec=28, rounding=ROUND_FLOOR):
-        return amount / fx.rate(currency)
+        return amount / _cash_rate(currency, fx)
+
+
+def _cash_rate(currency: str, fx: FxSnapshot | None) -> Decimal:
+    if currency == 'rub':
+        return Decimal(1)
+    if fx is None:
+        raise ValueError('missing FX valuation rate')
+    return fx.rate(currency)
 
 
 def freeze_money(values: Mapping[str, Decimal]) -> Mapping[str, Decimal]:
@@ -116,26 +123,40 @@ class CashPools:
         return self.balances.get(path, {}).get(currency_code(currency), ZERO)
 
     def total(self, currency: str) -> Decimal:
-        """Physical upper bound includes protected/unallocated funds."""
+        """Combined owner balances and protected cash in one currency."""
         code = currency_code(currency)
         return exact_sum((self.protected.get(code, ZERO), *(
             money.get(code, ZERO) for money in self.balances.values())))
+
+    def unassigned_cash(self, available: Mapping[str, Decimal]) -> dict[str, Decimal]:
+        """Subtract assigned and protected balances from validated physical cash by currency."""
+        return {currency: difference(amount, self.total(currency))
+                for currency, amount in freeze_money(available).items()}
+
+
+def initial_rub_cash_pools(snapshot: ExecutionSnapshot, rules: dict[str, TradeRules],
+                           limits: Mapping[Path, Decimal]) -> CashPools:
+    """Assign RUB for purchase preview, leaving excess physical cash unassigned."""
+    amounts = allocate_money(cash_bound(snapshot, rules), limits)
+    return CashPools({path: {'rub': amount} for path, amount in amounts.items()})
 
 
 def cash_headroom(strategy: StrategyPlan, ownership: Mapping[Path, Mapping[str, Decimal]],
                   marks: Mapping[str, Decimal]) -> dict[Path, Decimal]:
     """Full leaf money allowance includes its reserve, never the parent's floor."""
-    return {path: max(ZERO, difference(node.budget, exact_sum(
-        exact_product(quantity, marks[uid]) for uid, quantity in ownership[path].items())))
+    return {path: max(ZERO, difference(node.budget, _owned_rub_value(ownership[path], marks)))
             for path, node in leaves(strategy).items()}
 
 
-def initial_cash_pools(strategy: StrategyPlan, ownership: Mapping[Path, Mapping[str, Decimal]],
-                       marks: Mapping[str, Decimal], available: Mapping[str, Decimal],
+def _owned_rub_value(positions: Mapping[str, Decimal], marks: Mapping[str, Decimal]) -> Decimal:
+    """Value the leaf's exact pieces at the caller's RUB marks."""
+    return exact_sum(exact_product(quantity, marks[uid]) for uid, quantity in positions.items())
+
+
+def initial_cash_pools(available: Mapping[str, Decimal], headroom: Mapping[Path, Decimal],
                        fx: FxSnapshot, *, preferences: CashPools | None = None) -> CashPools:
-    # pylint: disable=too-many-arguments,too-many-positional-arguments
     """Assign existing money once; retain unallocated COMPOSITE capital separately."""
-    limits = cash_headroom(strategy, ownership, marks)
+    limits = dict(headroom)
     by_path = {path: {} for path in limits}
     remaining = dict(freeze_money(available))
     if preferences is not None:
@@ -147,19 +168,36 @@ def initial_cash_pools(strategy: StrategyPlan, ownership: Mapping[Path, Mapping[
 def _assign_cash(by_path, limits, remaining, fx, preferences):
     currencies = sorted(remaining, key=lambda currency: currency == 'rub')
     for currency in currencies:
-        capacities = [native_allowance(
-            min(limits[path], preferences.amount(path, currency))
-            if preferences is not None else limits[path], currency, fx)
-                      for path in limits]
-        if not any(capacities):
-            continue
-        parts = proportional_split(min(remaining[currency], exact_sum(capacities)), capacities,
-                                   ceilings=capacities)
-        for path, part in zip(limits, parts):
-            by_path[path][currency] = exact_sum((by_path[path].get(currency, ZERO), part))
-            limits[path] = max(ZERO, difference(limits[path], fx.to_rub(
-                MoneyAmount(currency, part)).amount))
-        remaining[currency] = difference(remaining[currency], exact_sum(parts))
+        caps = limits if preferences is None else {
+            path: min(limit, preferences.amount(path, currency)) for path, limit in limits.items()}
+        parts = _allocate_share(remaining[currency], currency, limits, fx, caps)
+        for path, part in parts.items():
+            _add_cash(by_path[path], currency, part)
+        remaining[currency] = difference(remaining[currency], exact_sum(parts.values()))
+
+
+@dataclass(frozen=True, slots=True)
+class CashProceeds:
+    """Confirmed SELL facts in native units, with their expected settlement currency."""
+    pieces: Mapping[Path, Decimal]
+    cash: Mapping[str, Decimal] | None
+    currency: str
+
+    def __post_init__(self) -> None:
+        for path, quantity in self.pieces.items():
+            validate_path(path)
+            finite_decimal(quantity, 'proceeds ownership', positive=True)
+        if not self.pieces:
+            raise ValueError('proceeds require ownership')
+        object.__setattr__(self, 'pieces', MappingProxyType(dict(self.pieces)))
+        object.__setattr__(self, 'currency', currency_code(self.currency))
+        if self.cash is not None:
+            object.__setattr__(self, 'cash', freeze_money(self.cash))
+
+    def amount(self, currency: str | None = None) -> Decimal | None:
+        """Read a proven amount, defaulting to the expected settlement currency."""
+        code = self.currency if currency is None else currency_code(currency)
+        return None if self.cash is None else self.cash.get(code)
 
 
 def sale_paths(origin: Path, by_path: Mapping[Path, StrategyPlan],
@@ -181,113 +219,243 @@ def sale_paths(origin: Path, by_path: Mapping[Path, StrategyPlan],
     return result
 
 
-def allocate_rub_after_sales(
-        strategy: StrategyPlan, ownership: Mapping[Path, Mapping[str, Decimal]],
-        marks: Mapping[str, Decimal], initial_money: Mapping[Path, Decimal],
-        available_rub: Decimal, sales: Sequence[tuple[Mapping[Path, Decimal], Decimal | None]],
-) -> tuple[dict[Path, Decimal], tuple[int, ...], bool]:
-    # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-    """Return funded RUB by owner, indexes of unproven scoped sales and zero-credit status."""
-    limits = spending_limits(strategy, ownership, marks)
-    initial = allocate_money(available_rub, {
-        path: min(limit, initial_money[path]) for path, limit in limits.items()})
-    remaining = difference(available_rub, exact_sum(initial.values()))
-    gaps = {path: difference(limit, initial[path]) for path, limit in limits.items()}
-    by_path = {node.path: node for node in nodes(strategy)}
-    all_paths = set(limits)
-    sale_credits = dict.fromkeys(limits, ZERO)
-    restricted = []
-    shared_pool = bool(sales)
-    for index, (pieces, amount) in enumerate(sales):
-        origins = sorted(pieces)
-        scopes = {origin: sale_paths(origin, by_path, limits) for origin in origins}
-        common_scope = all(scope == all_paths for scope in scopes.values())
-        shared_pool = shared_pool and common_scope
-        if amount is None:
-            # Fresh account cash does not identify an isolated seller's proceeds.
-            if not common_scope:
-                restricted.append(index)
-            continue
-        parts = proportional_split(amount, [pieces[origin] for origin in origins])
-        for origin, part in zip(origins, parts):
-            scoped = {path: max(ZERO, difference(gap, sale_credits[path]))
-                      if path in scopes[origin] else ZERO for path, gap in gaps.items()}
-            for path, credit in allocate_money(part, scoped).items():
-                sale_credits[path] = exact_sum((sale_credits[path], credit))
-    extra = allocate_money(remaining, sale_credits)
-    if shared_pool and any(amount is None for _, amount in sales):
-        residual = allocate_money(difference(remaining, exact_sum(extra.values())), {
-            path: difference(gap, extra[path]) for path, gap in gaps.items()})
-        extra = {path: exact_sum((extra[path], residual[path])) for path in limits}
-    funded = {path: exact_sum((initial[path], extra[path])) for path in limits}
-    return funded, tuple(restricted), bool(sales) and not exact_sum(extra.values())
+def _sale_scopes(pieces: Mapping[Path, Decimal], by_path: Mapping[Path, StrategyPlan],
+                 limits: Mapping[Path, Decimal]) -> dict[Path, set[Path]]:
+    if any(origin not in by_path for origin in pieces):
+        raise ValueError('unknown proceeds owner')
+    return {origin: sale_paths(origin, by_path, limits) for origin in pieces}
+
+
+def _split_proceeds(amount: Decimal, pieces: Mapping[Path, Decimal]) -> dict[Path, Decimal]:
+    """Split the full fact by sold pieces before enforcing each origin's scope."""
+    origins = sorted(pieces)
+    return dict(zip(origins, proportional_split(amount, [pieces[origin] for origin in origins])))
+
+
+SaleShare = tuple[int, Path, str]
+SaleCredit = tuple[int, Path, Path, str]
+OwnerCash = tuple[Path, str]
 
 
 @dataclass(frozen=True, slots=True)
-class CashProceeds:
-    """Confirmed attribution or explicit unknown cash; never a quote/balance delta."""
-    pieces: Mapping[Path, Decimal]
-    cash: Mapping[str, Decimal] | None
+class SaleCashResult:
+    """Confirmed attribution and separate use of free cash after a fresh snapshot."""
+    pools: CashPools
+    unassigned: Mapping[str, Decimal] | None = None
+    # Keys are (sale index, origin, recipient, currency) and (sale index, origin, currency).
+    sale_credits: Mapping[SaleCredit, Decimal] = field(default_factory=dict)
+    tails: Mapping[SaleShare, Decimal] = field(default_factory=dict)
+    shared_cash: Mapping[OwnerCash, Decimal] = field(default_factory=dict)
+    unknown_restricted: tuple[tuple[int, str], ...] = ()
 
-    def __post_init__(self) -> None:
-        for path, quantity in self.pieces.items():
-            validate_path(path)
-            finite_decimal(quantity, 'proceeds ownership', positive=True)
-        if not self.pieces:
-            raise ValueError('proceeds require ownership')
-        object.__setattr__(self, 'pieces', MappingProxyType(dict(self.pieces)))
-        if self.cash is not None:
-            object.__setattr__(self, 'cash', freeze_money(self.cash))
+    @property
+    def accepted(self) -> bool:
+        """A protected balance must fit before any cash can be used."""
+        return self.unassigned is not None
+
+    @property
+    def has_new_credit(self) -> bool:
+        """Both proven credits and separately permitted shared cash fund the pass."""
+        return bool(self.sale_credits or self.shared_cash)
 
 
-def credit_cash_pools(strategy: StrategyPlan, initial: CashPools,
-                      available: Mapping[str, Decimal], headroom: Mapping[Path, Decimal],
-                      fx: FxSnapshot, proceeds: Sequence[CashProceeds]) -> CashPools:
+def reconcile_sale_cash(
+        strategy: StrategyPlan, initial: CashPools, available: Mapping[str, Decimal],
+        limits: Mapping[Path, Decimal], fx: FxSnapshot | None, sales: Sequence[CashProceeds],
+) -> SaleCashResult:
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-    """Fresh cash constrains attribution; unknown isolated proceeds remain deferred (#9)."""
+    """Credit each native SELL share within fresh availability and original FX headroom."""
     available = freeze_money(available)
-    if any(initial.total(currency) > amount for currency, amount in available.items()) or any(
-            initial.total(currency) and currency not in available
-            for money in (*initial.balances.values(), initial.protected) for currency in money):
-        raise ValueError('initial pools exceed fresh cash; debit the original owner first')
-    balances = {path: dict(money) for path, money in initial.balances.items()}
+    spendable = _spendable_cash(initial, available)
+    if spendable is None:
+        return SaleCashResult(initial)
+
+    by_path = _sale_tree(strategy, initial, limits)
+    balances = _cash_balances(initial, limits)
+    _reconcile_balances(balances, spendable)
+    gaps = _cash_gaps(limits, balances, fx)
+    scopes, restricted, shared_currencies = _sale_permissions(sales, by_path, limits)
+    remaining = _cash_remaining(spendable, balances)
+    shares = _sale_shares(sales)
+    known = {}
+    for key, share in shares.items():
+        currency = key[2]
+        free = remaining.get(currency, ZERO)
+        credit = min(share, free)
+        if credit:
+            parts = _credit_parts(key, credit, scopes, gaps, fx)
+            known.update(parts)
+            remaining[currency] = difference(free, exact_sum(parts.values()))
+
+    tails = _apply_sale_credits(balances, known, shares)
+    shared = {}
+    if shared_currencies:
+        shared = _assign_shared_cash(
+            balances, _cash_gaps(limits, balances, fx), fx, remaining, shared_currencies)
+    pools = CashPools(balances, initial.protected)
+    return SaleCashResult(pools, pools.unassigned_cash(available), known, tails, shared, restricted)
+
+
+def reconcile_rub_sale_cash(
+        strategy: StrategyPlan, initial: CashPools, available: Mapping[str, Decimal],
+        limits: Mapping[Path, Decimal], sales: Sequence[CashProceeds], *, rub_cap: Decimal,
+) -> SaleCashResult:
+    # pylint: disable=too-many-arguments,too-many-locals
+    """Size RUB credits within owner spending limits, then cap them proportionally."""
+    available = freeze_money(available)
+    spendable = _spendable_cash(initial, available)
+    if spendable is None:
+        return SaleCashResult(initial)
+
+    by_path = _sale_tree(strategy, initial, limits)
+    spendable['rub'] = min(spendable.get('rub', ZERO), finite_decimal(rub_cap, 'RUB cash cap'))
+    balances = _cash_balances(initial, limits)
+    for path, money in balances.items():
+        if 'rub' in money:
+            money['rub'] = min(money['rub'], limits[path])
+    _reconcile_balances(balances, spendable)
+    gaps = _cash_gaps(limits, balances, None)
+    scopes, restricted, shared_currencies = _sale_permissions(sales, by_path, limits)
+    shares = _sale_shares(sales, currency='rub')
+    known = {}
+    for key, share in shares.items():
+        if share:
+            known.update(_credit_parts(key, share, scopes, gaps, None))
+    known = _limit_rub_credits(known, _cash_remaining(spendable, balances)['rub'])
+
+    tails = _apply_sale_credits(balances, known, shares)
+    shared = {}
+    if 'rub' in shared_currencies:
+        shared = _assign_shared_cash(
+            balances, _cash_gaps(limits, balances, None), None,
+            _cash_remaining(spendable, balances), {'rub'})
+    pools = CashPools(balances, initial.protected)
+    return SaleCashResult(pools, pools.unassigned_cash(available), known, tails, shared, restricted)
+
+
+def _spendable_cash(initial, available):
+    if any(amount > available.get(currency, ZERO)
+           for currency, amount in initial.protected.items()):
+        return None
+    return {currency: difference(amount, initial.protected.get(currency, ZERO))
+            for currency, amount in available.items()}
+
+
+def _sale_tree(strategy, initial, limits):
     by_path = {node.path: node for node in nodes(strategy)}
-    limits = dict(headroom)
-    for path in limits:
-        limits[path] = max(ZERO, difference(limits[path], exact_sum(
-            fx.to_rub(MoneyAmount(currency, amount)).amount
-            for currency, amount in balances.get(path, {}).items())))
-    unknown_shared = bool(proceeds)
-    for credit in proceeds:
-        origins = sorted(credit.pieces)
-        if any(origin not in by_path for origin in origins):
-            raise ValueError('unknown proceeds owner')
-        scopes = {origin: sale_paths(origin, by_path, limits) for origin in origins}
-        unknown_shared = unknown_shared and all(scope == set(limits) for scope in scopes.values())
-        for currency, amount in (credit.cash or {}).items():
-            parts = proportional_split(amount, [credit.pieces[origin] for origin in origins])
-            for origin, part in zip(origins, parts):
-                _credit(balances, initial.protected, available, limits, fx,
-                        MoneyAmount(currency, part), scopes[origin])
-    if unknown_shared and any(not credit.cash for credit in proceeds):
-        for currency, amount in available.items():
-            _credit(balances, initial.protected, available, limits, fx,
-                    MoneyAmount(currency, amount), set(limits))
-    return CashPools(balances, initial.protected)
+    if limits.keys() != {path for path, node in by_path.items() if not node.children}:
+        raise ValueError('cash limits must cover all leaves')
+    if initial.balances.keys() - limits.keys():
+        raise ValueError('initial cash owner must be a leaf')
+    return by_path
 
 
-def _credit(balances, protected, available, limits, fx, money, scope):
-    # pylint: disable=too-many-arguments,too-many-positional-arguments
-    remaining = max(ZERO, difference(available.get(money.currency, ZERO), exact_sum((
-        protected.get(money.currency, ZERO), *(
-            values.get(money.currency, ZERO) for values in balances.values())))))
-    paths = sorted(scope)
-    caps = [native_allowance(limits[path], money.currency, fx) for path in paths]
-    if not any(caps):
-        return
-    parts = proportional_split(min(money.amount, remaining, exact_sum(caps)), caps, ceilings=caps)
-    for path, amount in zip(paths, parts):
-        values = balances.setdefault(path, {})
-        values[money.currency] = exact_sum((values.get(money.currency, ZERO), amount))
-        limits[path] = max(ZERO, difference(limits[path], fx.to_rub(
-            MoneyAmount(money.currency, amount)).amount))
+def _apply_sale_credits(balances, known, shares):
+    credited_by_share: dict[SaleShare, Decimal] = {}
+    for (index, origin, path, currency), amount in known.items():
+        _add_cash(balances[path], currency, amount)
+        _add_cash(credited_by_share, (index, origin, currency), amount)
+    return {key: difference(share, credited_by_share.get(key, ZERO))
+            for key, share in shares.items() if share > credited_by_share.get(key, ZERO)}
+
+
+def _cash_balances(initial, limits):
+    return {path: dict(initial.balances.get(path, {})) for path in sorted(limits)}
+
+
+def _reconcile_balances(balances, spendable):
+    currencies = dict.fromkeys(code for money in balances.values() for code in money)
+    for code in currencies:
+        existing = {path: money[code] for path, money in balances.items() if code in money}
+        for path, amount in allocate_money(spendable.get(code, ZERO), existing).items():
+            balances[path][code] = amount
+
+
+def _cash_remaining(spendable, balances):
+    return {code: difference(amount, exact_sum(money.get(code, ZERO)
+                                               for money in balances.values()))
+            for code, amount in spendable.items()}
+
+
+def _cash_gaps(limits, balances, fx):
+    return {path: max(ZERO, difference(limit, exact_sum(
+        exact_product(amount, _cash_rate(code, fx))
+        for code, amount in balances[path].items() if amount)))
+            for path, limit in limits.items()}
+
+
+def _allocate_share(amount, currency, gaps, fx, rub_caps):
+    caps = {path: native_allowance(cap, currency, fx) if cap else ZERO
+            for path, cap in rub_caps.items()}
+    if not any(caps.values()):
+        return {}
+    parts = allocate_money(amount, caps)
+    rate = _cash_rate(currency, fx)
+    for path, part in parts.items():
+        gaps[path] = difference(gaps[path], exact_product(part, rate))
+    return parts
+
+
+def _add_cash(values, key, amount):
+    values[key] = exact_sum((values.get(key, ZERO), amount))
+
+
+def _sale_permissions(sales, by_path, limits):
+    scopes, restricted, shared_currencies = [], [], set()
+    all_paths = set(limits)
+    fully_shared = True
+    for index, sale in enumerate(sales):
+        allowed = _sale_scopes(sale.pieces, by_path, limits)
+        scopes.append(allowed)
+        shared = all(scope == all_paths for scope in allowed.values())
+        fully_shared = fully_shared and shared
+        if sale.amount() is None:
+            if shared:
+                shared_currencies.add(sale.currency)
+            else:
+                restricted.append((index, sale.currency))
+    return scopes, tuple(restricted), shared_currencies if fully_shared else set()
+
+
+def _sale_shares(sales, *, currency=None) -> dict[SaleShare, Decimal]:
+    shares = {}
+    for index, sale in enumerate(sales):
+        for code, amount in (sale.cash or {}).items():
+            if not amount or (currency is not None and code != currency):
+                continue
+            for origin, share in _split_proceeds(amount, sale.pieces).items():
+                shares[index, origin, code] = share
+    return shares
+
+
+def _credit_parts(key, amount, scopes, gaps, fx) -> dict[SaleCredit, Decimal]:
+    index, origin, currency = key
+    caps = {path: gaps[path] for path in scopes[index][origin]}
+    parts = _allocate_share(amount, currency, gaps, fx, caps)
+    return {(index, origin, path, currency): part for path, part in parts.items() if part}
+
+
+def _limit_rub_credits(known, remaining):
+    by_recipient: dict[Path, dict[SaleCredit, Decimal]] = {}
+    for key, amount in known.items():
+        by_recipient.setdefault(key[2], {})[key] = amount
+    totals = {path: exact_sum(parts.values()) for path, parts in by_recipient.items()}
+    if exact_sum(totals.values()) <= remaining:
+        return known
+    result = {}
+    for path, amount in allocate_money(remaining, totals).items():
+        shares = by_recipient[path]
+        weights = tuple(shares.values())
+        result.update(zip(shares, proportional_split(amount, weights, ceilings=weights)))
+    return {key: result[key] for key in known if result[key]}
+
+
+def _assign_shared_cash(balances, gaps, fx, remaining, currencies):
+    shared = {}
+    for currency, amount in remaining.items():
+        if currency in currencies and amount:
+            for path, part in _allocate_share(amount, currency, gaps, fx, gaps).items():
+                if part:
+                    _add_cash(balances[path], currency, part)
+                    shared[path, currency] = part
+    return shared

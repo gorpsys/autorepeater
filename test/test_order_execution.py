@@ -1,5 +1,4 @@
 """SDK boundary and one-pass stopping rules, using offline fakes only."""
-from copy import deepcopy
 from dataclasses import replace
 from decimal import Decimal as D
 import inspect
@@ -215,7 +214,7 @@ def test_sale_settlement_timeout_never_funds_buys(clock, caplog, blocked):
                                          else destination({'X': D(10)}))
     data.get_trade_rules.return_value = rules('X', 'Y', 'Z')
     with (caplog.at_level('INFO', logger='tinkoffBot'),
-          patch.object(execution_module, 'allocate_rub_after_sales', autospec=True) as allocate):
+          patch.object(execution_module, 'reconcile_rub_sale_cash', autospec=True) as allocate):
         result = execute_plan('offline', sale_plan(), data, executor)
     allocate.assert_not_called()
     assert (result.state, result.stage, result.reason) == (
@@ -318,7 +317,7 @@ def test_pending_sale_timeout_stops_remaining_orders(clock, caplog):
     executor.get_order_state.return_value = pending
     data = create_autospec(ExecutionData, instance=True, spec_set=True)
     with (caplog.at_level('INFO', logger='tinkoffBot'), pytest.raises(OrderExecutionError),
-          patch.object(execution_module, 'allocate_rub_after_sales', autospec=True) as allocate):
+          patch.object(execution_module, 'reconcile_rub_sale_cash', autospec=True) as allocate):
         execute_plan('offline', plan, data, executor)
     allocate.assert_not_called()
     assert not data.mock_calls
@@ -832,14 +831,59 @@ def _rub_cash_plan():
     ownership = {(0,): {}, (1,): {}}
     common = OrderIntent('common', 'SELL', 1, 1, {(): D(1)})
     local = OrderIntent('local', 'SELL', 1, 1, {(0,): D(1)})
-    return OrderPlan(tree, destination(), ownership, {}, {}, dict.fromkeys(ownership, D(0)),
-                     (common, local), ())
+    return OrderPlan(tree, destination(), ownership, {}, rules('common', 'local'),
+                     dict.fromkeys(ownership, D(0)), (common, local), ())
 
 
 def _confirmed_rub_money(plan, snapshot, rules_after_sales, receipts):
     # pylint: disable=protected-access
+    sales = execution_module._sale_proceeds(
+        plan, receipts, execution_module._sale_currencies(plan))
     return execution_module._fresh_money(
-        plan, plan.ownership, snapshot, rules_after_sales, receipts)
+        plan, plan.ownership, snapshot, rules_after_sales, sales)
+
+
+def test_rub_executor_passes_ordered_sale_facts_with_planned_currency(caplog):
+    """The full cash map enters allocation, with currencies fixed before settlement."""
+    plan = _rub_cash_plan()
+    plan = replace(plan, rules={**rules('common'), **rules('local', currency='CNY')})
+    receipts = (receipt(plan.sells[0], cash={'RUB': D(60)}),
+                receipt(plan.sells[1], cash={'RUB': D(0), 'cNy': D(6)}))
+    limits = rules('A', 'B', 'common', 'local')
+    snapshot = replace(destination(cash='80'), available_cash={'rub': D(80), 'cny': D(6)})
+    with (caplog.at_level('INFO', logger='tinkoffBot'),
+          patch.object(execution_module, 'reconcile_rub_sale_cash', autospec=True, spec_set=True,
+                       side_effect=cash_pools.reconcile_rub_sale_cash) as allocate):
+        assert _confirmed_rub_money(plan, snapshot, limits, receipts) == {
+            (0,): D(30), (1,): D(30)}
+
+    allocate.assert_called_once()
+    assert allocate.call_args.args[2] == {'rub': D(80), 'cny': D(6)}
+    assert allocate.call_args.kwargs == {'rub_cap': D(80)}
+    common, local = allocate.call_args.args[-1]
+    assert common.pieces == plan.sells[0].pieces and common.amount() == D(60)
+    assert local.pieces == plan.sells[1].pieces and local.currency == 'cny'
+    assert local.amount() == D(6)
+    assert list(local.cash.items()) == [('rub', D(0)), ('cny', D(6))]
+    assert receipts[1].cash == {'RUB': D(0), 'cNy': D(6)}
+    result = cash_pools.reconcile_rub_sale_cash(
+        *allocate.call_args.args, **allocate.call_args.kwargs)
+    assert result.pools.total('cny') == 0
+    assert result.unassigned == {'rub': D(20), 'cny': D(6)}
+    assert not result.unknown_restricted
+    assert not caplog.messages
+
+
+@pytest.mark.parametrize('cash', [
+    {'rub': D(0), 'RUB': D(60)}, {'RUB': D(60), 'rub': D(0)},
+])
+def test_rub_executor_rejects_duplicate_normalized_proceeds(cash):
+    """An explicit zero cannot hide a second fact in the same currency."""
+    plan = _rub_cash_plan()
+    plan = replace(plan, sells=plan.sells[:1])
+    receipts = (receipt(plan.sells[0], cash=cash),)
+    with pytest.raises(ValueError, match='duplicate cash currency'):
+        _confirmed_rub_money(plan, destination(cash='60'), rules('A'), receipts)
 
 
 @pytest.mark.parametrize('cap,reverse,expected', [
@@ -851,16 +895,28 @@ def test_rub_cash_uses_own_cap_and_preserves_sale_credit_order(cap, reverse, exp
     plan = _rub_cash_plan()
     if reverse:
         plan = replace(plan, sells=tuple(reversed(plan.sells)))
-    limits = rules('A', 'B', 'disabled')
+    limits = rules('A', 'B', 'disabled', 'no-bestprice', 'zero-lots', 'foreign')
     limits['A'] = replace(limits['A'], buy_money_amount=D(70))
     limits['B'] = replace(limits['B'], buy_money_amount=D(cap))
     limits['disabled'] = replace(limits['disabled'], buy_money_amount=D(500),
                                  api_trade_available=False)
+    limits['no-bestprice'] = replace(limits['no-bestprice'], bestprice_order_available=False)
+    limits['zero-lots'] = replace(limits['zero-lots'], buy_max_lots=0)
+    limits['foreign'] = replace(limits['foreign'], currency='cny')
     cash = destination(cash='140' if cap == 90 else '200')
     receipts = tuple(receipt(intent, cash={'rub': D(100)}) for intent in plan.sells)
     assert _confirmed_rub_money(plan, cash, limits, receipts) == {
         (0,): D(expected[0]), (1,): D(expected[1]),
     }
+
+
+def test_rub_cash_shrinks_previous_assignments_when_snapshot_is_short():
+    """A fresh RUB cap reduces earlier assignments proportionally without a sale."""
+    plan = replace(_rub_cash_plan(), money={(0,): D(60), (1,): D(20)}, sells=())
+    limits = {uid: replace(rule, buy_money_amount=D(100)) for uid, rule in rules('A', 'B').items()}
+
+    balances = _confirmed_rub_money(plan, destination(cash='40'), limits, ())
+    assert balances == {(0,): D(30), (1,): D(10)}
 
 
 @pytest.mark.parametrize('common,local,expected,scoped,zero', [
@@ -883,7 +939,8 @@ def test_rub_cash_distinguishes_unknown_proceeds_and_confirmed_zero(
             plan, destination(cash='140'), limits, receipts
         ) == {(0,): D(expected), (1,): D(expected)}
     assert caplog.messages == (
-        (['Defer scoped purchases: sale cash attribution unavailable UID local'] if scoped else [])
+        (['Defer scoped purchases: sale cash attribution unavailable UID local '
+          'expected_currency=rub'] if scoped else [])
         + (['Defer scoped purchases: fresh availability has no permitted funded lot']
            if zero else [])
     )
@@ -902,7 +959,8 @@ def test_rub_cash_mixed_credit_uses_each_origins_scope(extra_isolated, caplog):
     known = OrderIntent('known', 'SELL', 3, 1, {(0, 0): D(2), (1,): D(1)})
     common = OrderIntent('common', 'SELL', 1, 1, {(): D(1)})
     local = OrderIntent('local', 'SELL', 1, 1, {(0, 0): D(1)})
-    plan = OrderPlan(tree, destination(), ownership, {}, rules('A', 'B', 'C'), money,
+    plan = OrderPlan(tree, destination(), ownership, {},
+                     rules('A', 'B', 'C', 'known', 'common', 'local'), money,
                      (known, common, local) if extra_isolated else (known, common), ())
     receipts = (receipt(known, cash={'rub': D(90)}), receipt(common))
     if extra_isolated:
@@ -912,8 +970,8 @@ def test_rub_cash_mixed_credit_uses_each_origins_scope(extra_isolated, caplog):
             plan, destination(cash='130'), plan.rules, receipts
         ) == {(0, 0): D(60), (0, 1): D(30), (1,): D(30)}
     assert caplog.messages == (
-        ['Defer scoped purchases: sale cash attribution unavailable UID local']
-        if extra_isolated else [])
+        ['Defer scoped purchases: sale cash attribution unavailable UID local '
+         'expected_currency=rub'] if extra_isolated else [])
 
 
 def test_rub_buy_without_sales_uses_the_initial_snapshot(clock):
@@ -928,29 +986,3 @@ def test_rub_buy_without_sales_uses_the_initial_snapshot(clock):
     assert executor.mock_calls == [call.submit_order('offline', intent)]
     assert not data.mock_calls
     clock.assert_not_called()
-
-
-@pytest.mark.parametrize('budget_b,initial,available,sales,expected', [
-    (100, (30, 10), 20, (), ((15, 5), (), False)),
-    (50, (0, 0), 60, (({(): D(1)}, None),), ((40, 20), (), False)),
-    (100, (0, 0), 90, (({(): D(1)}, D(0)), ({(0,): D(1)}, None)),
-     ((0, 0), (1,), True)),
-])
-def test_rub_allocation_is_pure_and_reports_facts(
-        budget_b, initial, available, sales, expected, caplog):
-    # pylint: disable=too-many-arguments,too-many-positional-arguments
-    """Neutral facts suffice for allocation, without mutating inputs or reporting."""
-    tree = parent((leaf((0,), {'A': D(100)}),
-                   leaf((1,), {'B': D(budget_b)}, budget=str(budget_b))),
-                  unassigned={'common': D(1)})
-    inputs = ({(0,): {}, (1,): {}}, {'A': D(1), 'B': D(1)},
-              {(0,): D(initial[0]), (1,): D(initial[1])}, D(available), sales)
-    original = deepcopy((tree, *inputs))
-    error = AssertionError('cash allocation performed I/O')
-    with (caplog.at_level('DEBUG'), patch('builtins.open', side_effect=error),
-          patch('socket.socket', side_effect=error), patch('time.sleep', side_effect=error)):
-        result = cash_pools.allocate_rub_after_sales(tree, *inputs)
-    amounts, restricted, zero = expected
-    assert result == ({(0,): D(amounts[0]), (1,): D(amounts[1])}, restricted, zero)
-    assert (tree, *inputs) == original
-    assert not caplog.messages
