@@ -2,6 +2,7 @@
 from collections.abc import Callable
 from uuid import UUID, uuid4
 
+from grpc import StatusCode
 from t_tech.invest import (
     OrderDirection, OrderExecutionReportStatus, OrderState, OrderType, PostOrderResponse,
 )
@@ -10,9 +11,10 @@ from t_tech.invest.services import Services
 
 from autorepeater.execution import ExecutionReceipt, OrderExecutionError, OrderNotSubmittedError
 from autorepeater.cash_facts import MoneyAmount, OrderAmounts
-from autorepeater.grpc_deadline import remaining_read_timeout
 from autorepeater.logging_config import logger as LOGGER
 from autorepeater.order_intent import OrderIntent, validate_intent
+from autorepeater.read_budget import remaining_read_timeout
+from autorepeater.submission_guard import SubmissionGuardError, check_submission_guard
 from autorepeater.tinvest_diagnostics import call_once
 from autorepeater.tinvest_requests import call_api
 
@@ -50,23 +52,42 @@ def _receipt(response: PostOrderResponse | OrderState, *,
             for value in (requested, executed))
             or not 0 <= executed <= requested):
         raise OrderExecutionError('invalid order lot counts; stopping pass', request_id=request_id)
-    amounts = _amounts(response, uid, sides[direction], order_id, requested)
+    amounts = _amounts(response, (uid, sides[direction], order_id),
+                       executed if explicit else requested, explicit=explicit)
+    rejection = (_rejection_reason(getattr(response, 'message', None))
+                 if explicit and statuses[status] == 'REJECTED' and executed == 0 else None)
     return ExecutionReceipt(uid, sides[direction], order_id, statuses[status],
-                            requested, executed, {}, amounts)
+                            requested, executed, {}, amounts, rejection_reason=rejection)
 
 
-def _amounts(response, uid, side, order_id, lots):
-    """Optional monetary facts cannot repair identity or fabricate exact cash."""
+def _rejection_reason(message):
+    """Recognize documented collateral reasons without exposing broker text."""
+    if not isinstance(message, str):
+        return None
+    if message.strip().lower() in {
+        '30034', 'not enough balance', '30034: not enough balance',
+        '30042', 'not enough assets for a margin trade',
+        '30042: not enough assets for a margin trade',
+    }:
+        return 'insufficient_collateral'
+    return None
+
+
+def _nonnegative_amount(value):
     try:
-        total = response.total_order_amount
-        fee = response.executed_commission
-        total = MoneyAmount.from_units_nano(total.currency, total.units, total.nano)
-        fee = MoneyAmount.from_units_nano(fee.currency, fee.units, fee.nano)
-        if total.amount < 0 or fee.amount < 0:
-            return None
+        amount = MoneyAmount.from_units_nano(value.currency, value.units, value.nano)
     except (AttributeError, ValueError):
         return None
-    return OrderAmounts(uid, side, order_id, lots, total, fee)
+    return amount if amount.amount >= 0 else None
+
+
+def _amounts(response, identity, lots, *, explicit):
+    """Optional monetary facts cannot repair identity or fabricate exact cash."""
+    total = _nonnegative_amount(getattr(response, 'total_order_amount', None))
+    fee = _nonnegative_amount(getattr(response, 'executed_commission', None))
+    if fee is None or (not explicit and total is None):
+        return None
+    return OrderAmounts(*identity, lots, total, fee)
 
 
 def _send_bestprice(post_order, account_id, intent, request_id):
@@ -81,8 +102,12 @@ def _send_bestprice(post_order, account_id, intent, request_id):
     except RequestError as error:
         LOGGER.error('Order result unknown: request_id=%s uid=%s side=%s lots=%d '
                      'reason=transport failure', request_id, intent.uid, intent.side, intent.lots)
+        reason = (_rejection_reason(error.details) if intent.explicit_quantities
+                  and error.code is StatusCode.INVALID_ARGUMENT else None)
         raise OrderExecutionError('order submission failed; stopping pass',
-                                  request_id=request_id) from error
+                                  request_id=request_id, rejection_reason=reason) from error
+    except SubmissionGuardError:
+        raise
     except Exception as error:  # pylint: disable=broad-exception-caught
         if intent.explicit_quantities:
             raise OrderExecutionError('order submission outcome unknown',
@@ -106,12 +131,16 @@ class TInvestOrderExecutor:  # pylint: disable=too-few-public-methods
             request_id = str(self.order_id_factory())
             post_order = self.client.orders.post_order
             if explicit:
+                if str(UUID(request_id)) != request_id:
+                    raise ValueError('explicit order request ID is not a canonical UUID')
                 remaining_read_timeout()
         # No network method is invoked in this block, so all local failures are definite.
         except Exception as error:  # pylint: disable=broad-exception-caught
             if explicit:
                 raise OrderNotSubmittedError('local submission preparation failed') from error
             raise
+        if explicit:
+            check_submission_guard()
         response = _send_bestprice(post_order, account_id, intent, request_id)
         try:
             receipt = _receipt(response, request_id=request_id, explicit=explicit)

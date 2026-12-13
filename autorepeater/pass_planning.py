@@ -1,9 +1,9 @@
 """Shared, effect-free preparation of a working or replay planning pass."""
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from autorepeater.cash_facts import currency_code
-from autorepeater.execution_data import ExecutionSnapshot
+from autorepeater.execution_data import ExecutionSnapshot, TradeRules
 from autorepeater.strategy_allocation import build_marks, recovered_capital
 from autorepeater.strategy_data import DataAccessError, InstrumentType, PortfolioEntry
 from autorepeater.strategy_plan import (
@@ -11,6 +11,17 @@ from autorepeater.strategy_plan import (
     validate_plan, validate_positions, validate_profile,
 )
 from autorepeater.valuation import SecurityData
+
+
+@dataclass(frozen=True)
+class QuantityPreparation:
+    """Current snapshot and admissible rules for one explicit planning iteration."""
+
+    destination: ExecutionSnapshot
+    snapshot: object
+    profile: AllocationProfile
+    facts: QuantityFacts
+    rules: dict[str, TradeRules]
 
 
 def _destination_positions(destination: ExecutionSnapshot) -> tuple[PortfolioEntry, ...]:
@@ -101,10 +112,14 @@ def _plan_ownership(plan: StrategyPlan) -> dict[tuple[int, ...], dict[str, Decim
 
 
 def finalize_strategy_plan(plan: StrategyPlan, context: StrategyContext,
-                           unassigned: dict[str, Decimal], destination: ExecutionSnapshot
+                           unassigned: dict[str, Decimal], destination: ExecutionSnapshot, *,
+                           profile: AllocationProfile
                            ) -> tuple[StrategyPlan, dict[tuple[int, ...], dict[str, Decimal]],
                                       list[str]]:
     """Validate the original strategy result before preparing physical planning inputs."""
+    if (profile.explicit_quantities and isinstance(plan, StrategyPlan)
+            and isinstance(plan.explicit_quantities, bool)):
+        plan = replace(plan, explicit_quantities=True)
     validate_plan(plan, context)
     plan = replace(plan, unassigned={**plan.unassigned, **unassigned})
     ownership = _plan_ownership(plan)

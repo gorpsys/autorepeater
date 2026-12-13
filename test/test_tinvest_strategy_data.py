@@ -25,6 +25,7 @@ from t_tech.invest import PositionsSecurities
 from t_tech.invest import PositionsStreamResponse
 from t_tech.invest import Quotation
 from t_tech.invest import RequestError
+from t_tech.invest.schemas import InstrumentType as SdkInstrumentType
 from t_tech.invest.services import InstrumentsService
 from t_tech.invest.services import MarketDataService
 from t_tech.invest.services import OperationsService
@@ -167,6 +168,42 @@ def test_find_instruments_accepts_empty_response(client, data):
 
     assert data.find_instruments('missing') == []
     client.instruments.find_instrument.assert_called_once_with(query='missing')
+
+
+def test_find_instruments_keeps_known_other_sdk_kind(client, data):
+    """A confirmed option differs from a row with no instrument type evidence."""
+    client.instruments.find_instrument.return_value = FindInstrumentResponse(instruments=[
+        InstrumentShort(uid='option', ticker='NEO', instrument_type='option',
+                        instrument_kind=SdkInstrumentType.INSTRUMENT_TYPE_OPTION),
+        InstrumentShort(uid='option-without-kind', ticker='NEO', instrument_type='option',
+                        instrument_kind=SdkInstrumentType.INSTRUMENT_TYPE_UNSPECIFIED),
+        InstrumentShort(uid='unknown', ticker='NEO', instrument_type='',
+                        instrument_kind=SdkInstrumentType.INSTRUMENT_TYPE_UNSPECIFIED),
+        InstrumentShort(uid='future', ticker='NEO', instrument_type='futures',
+                        instrument_kind=SdkInstrumentType.INSTRUMENT_TYPE_FUTURES),
+        InstrumentShort(uid='conflicting', ticker='NEO', instrument_type='option',
+                        instrument_kind=SdkInstrumentType.INSTRUMENT_TYPE_FUTURES),
+    ])
+    results = data.find_instruments('NEO')
+    assert [item.reported_kind for item in results] == [
+        InstrumentType.OTHER, InstrumentType.OTHER, None,
+        InstrumentType.FUTURE, InstrumentType.FUTURE]
+    assert [item.kind_conflict for item in results] == [False, False, False, False, True]
+
+
+@pytest.mark.parametrize('kind', ['futures', 'share'])
+def test_future_identity_survives_missing_metadata_permission(client, data, kind):
+    """Full future metadata can establish identity independently of admission."""
+    client.instruments.get_instrument_by.return_value = InstrumentResponse(
+        instrument=Instrument(uid='uid', ticker='NEO', name='Test', instrument_type=kind,
+                              class_code='SPBDMFUT', lot=2, currency='RUB',
+                              api_trade_available_flag=None))
+    if kind == 'futures':
+        info = data.get_instrument('uid')
+        assert (info.uid, info.lot, info.api_trade_available) == ('uid', 2, None)
+    else:
+        with pytest.raises(ValueError, match='api_trade_available'):
+            data.get_instrument('uid')
 
 
 def test_get_instrument_uses_uid_query_and_full_metadata(client, data):

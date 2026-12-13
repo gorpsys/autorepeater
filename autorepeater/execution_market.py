@@ -35,6 +35,7 @@ from autorepeater.purchase_plan import funding_candidates
 from autorepeater.strategy_allocation import proportional_split
 from autorepeater.strategy_data import InstrumentType
 from autorepeater.strategy_plan import ZERO, difference, exact_product, exact_sum, validate_plan
+from autorepeater.submission_guard import guard_submission
 from autorepeater.valuation import SecurityData, Valuation
 
 SETTLEMENT_TIMEOUT = 30
@@ -169,10 +170,11 @@ class ExecutionMarket:
     # pylint: disable-next=too-many-arguments
     def execute(self, account_id: str, plan: OrderPlan, data: ExecutionData, executor,
                 value: Valuation | None = None, *,
-                before_submit: Callable[[], None] | None = None) -> ExecutionOutcome:
+                before_submit: Callable[[], None] | None = None,
+                dry_run: bool = False) -> ExecutionOutcome:
         """Preflight the whole tree, then stop on uncertainty without resubmission/rollback."""
         if plan.strategy.explicit_quantities:
-            return _execute_explicit_order(account_id, plan, executor, before_submit)
+            return _execute_explicit_order(account_id, plan, executor, before_submit, dry_run)
         with _record_confirmed_receipts() as pass_receipts:
             if plan.funding is None or value is None:
                 raise ValueError('native execution requires a funding plan')
@@ -192,7 +194,7 @@ class ExecutionMarket:
                 self, account_id, plan, data, executor, value, pass_receipts).run(currencies)
 
 
-def _execute_explicit_order(account_id, plan, executor, before_submit):
+def _execute_explicit_order(account_id, plan, executor, before_submit, dry_run):
     """Validate the prepared plan and submit its single physical intent without FX or cash."""
     if plan.funding is not None:
         raise ValueError('explicit quantity plans do not use monetary funding')
@@ -208,7 +210,12 @@ def _execute_explicit_order(account_id, plan, executor, before_submit):
     intent, = intents
     if before_submit is not None:
         before_submit()
-    result = execute_quantity_order(account_id, intent, executor)
+    logger.info('Explicit order: uid=%s side=%s lots=%s reason=%s debug=%s',
+                intent.uid, intent.side, intent.lots, plan.strategy.decision.reason, dry_run)
+    if dry_run:
+        return ExecutionOutcome(ExecutionState.NOOP, 'planning', 'no_execution')
+    with guard_submission(before_submit):
+        result = execute_quantity_order(account_id, intent, executor)
     for receipt in result.receipts:
         if plan.rules[intent.uid].instrument_type == InstrumentType.FUTURE:
             fee = confirmed_order_commission(receipt)

@@ -761,10 +761,14 @@ class NoSDK(importlib.abc.MetaPathFinder):
 assert not any(name.split('.')[0] in ('t_tech', 'grpc') for name in sys.modules)
 sys.meta_path.insert(0, NoSDK())
 from autorepeater import reporting
+from autorepeater.execution_data import ExecutionSnapshot
+from autorepeater.pass_planning import finalize_strategy_plan
 from test.test_strategy_contract import contract_case, assert_own_values, pure_plan_target
 from autorepeater.strategy_contract import validate_strategy
 from autorepeater.portfolio import validate_target
-from autorepeater.strategy_data import DataAccessError, InstrumentInfo, InstrumentMatch, InstrumentType, StrategyData
+from autorepeater.strategy_data import (
+    DataAccessError, InstrumentInfo, InstrumentMatch, InstrumentType, PortfolioSnapshot, StrategyData,
+)
 from autorepeater.strategy_plan import QuantityFacts, StrategyContext
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -839,7 +843,10 @@ snapshot = neo.load_snapshot(data)
 data.reset_mock()
 facts = QuantityFacts(datetime(2026, 12, 13, 13, tzinfo=timezone.utc), True)
 context = StrategyContext((), Decimal(0), Decimal(0), False, (), {}, facts)
-plan = neo.build_plan(snapshot, context)
+draft = neo.build_plan(snapshot, context)
+destination = ExecutionSnapshot(PortfolioSnapshot(()), Decimal(0), {}, {}, {}, {}, (), True)
+plan, _, _ = finalize_strategy_plan(
+    draft, context, {}, destination, profile=neo.allocation_profile(snapshot))
 assert plan.explicit_quantities and plan.target.quantities == {'future': Decimal(1)}
 assert neo.event_accounts('dst') == ('dst',)
 assert data.mock_calls == []

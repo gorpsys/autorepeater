@@ -15,7 +15,8 @@ from t_tech.invest.logging import Metadata
 
 from autorepeater.order_execution import TInvestOrderExecutor
 from autorepeater.execution import OrderExecutionError
-from autorepeater import grpc_deadline
+from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
+from autorepeater import read_budget
 from autorepeater.order_intent import OrderIntent
 from autorepeater.tinvest_execution_data import _read
 from autorepeater.tinvest_requests import call_api
@@ -221,7 +222,7 @@ def fixture_budget_time(monkeypatch):
         now[0] += seconds
 
     sleep = Mock(side_effect=advance)
-    monkeypatch.setattr(grpc_deadline, 'monotonic', lambda: now[0], raising=False)
+    monkeypatch.setattr(read_budget, 'monotonic', lambda: now[0])
     monkeypatch.setattr('autorepeater.tinvest_requests.time.sleep', sleep)
     return now, advance, sleep
 
@@ -231,7 +232,7 @@ def test_scope_expiration_stops_read_without_transport_cause(budget_time, prior_
     """Exhaustion before the first or between successful RPCs is a local timeout."""
     _, advance, sleep = budget_time
     method = Mock(return_value='response')
-    with grpc_deadline.read_deadline(30):
+    with read_budget.read_deadline(30):
         if prior_success:
             assert call_api(method, account_id='first') == 'response'
         advance(30)
@@ -255,7 +256,7 @@ def test_quota_waits_and_retries_share_budget(budget_time, caplog, budget, waits
                                   Metadata('tracking', None, None, None, None))
               for _ in waits]
     method = Mock(side_effect=[*errors, 'never'])
-    with grpc_deadline.read_deadline(budget):
+    with read_budget.read_deadline(budget):
         with pytest.raises(TimeoutError, match='^SDK read deadline expired$') as raised:
             call_api(method, account_id='dst', token=secret)
     assert raised.value.__cause__ is errors[-1]
@@ -282,7 +283,7 @@ def test_quota_rpc_time_also_reduces_wait_budget(budget_time):
         raise next(rejections)
 
     method = Mock(side_effect=read)
-    with grpc_deadline.read_deadline(30):
+    with read_budget.read_deadline(30):
         with pytest.raises(TimeoutError) as raised:
             call_api(method)
     assert raised.value.__cause__ is errors[-1]
@@ -301,7 +302,7 @@ def test_quota_exhausting_budget_does_not_sleep(budget_time):
         raise error
 
     method = Mock(side_effect=read)
-    with grpc_deadline.read_deadline(30):
+    with read_budget.read_deadline(30):
         with pytest.raises(TimeoutError) as raised:
             call_api(method)
     assert raised.value.__cause__ is error
@@ -315,7 +316,7 @@ def test_quota_sleep_overshoot_does_not_start_retry(budget_time):
     sleep.side_effect = lambda _: advance(31)
     error = invest.RequestError(StatusCode.RESOURCE_EXHAUSTED, 'quota', None)
     method = Mock(side_effect=[error, 'never'])
-    with grpc_deadline.read_deadline(30):
+    with read_budget.read_deadline(30):
         with pytest.raises(TimeoutError) as raised:
             call_api(method)
     assert raised.value.__cause__ is error
@@ -328,15 +329,15 @@ def test_quota_retry_can_succeed_with_unchanged_arguments(budget_time):
     _, advance, sleep = budget_time
     method = Mock(side_effect=[
         invest.RequestError(StatusCode.RESOURCE_EXHAUSTED, 'quota', None), 'response'])
-    with grpc_deadline.read_deadline(30):
+    with read_budget.read_deadline(30):
         assert call_api(method, account_id='dst') == 'response'
-        assert grpc_deadline.remaining_read_timeout() == 20
+        assert read_budget.remaining_read_timeout() == 20
         advance(17)
         assert call_api(method=Mock(return_value='next')) == 'next'
-        assert grpc_deadline.remaining_read_timeout() == 3
+        assert read_budget.remaining_read_timeout() == 3
     assert method.call_args_list == [call(account_id='dst')] * 2
     sleep.assert_called_once_with(10)
-    assert grpc_deadline.remaining_read_timeout() is None
+    assert read_budget.remaining_read_timeout() is None
 
 
 def test_interceptor_expiration_on_retry_keeps_actual_quota_cause(budget_time):
@@ -349,11 +350,11 @@ def test_interceptor_expiration_on_retry_keeps_actual_quota_cause(budget_time):
         if method.call_count == 1:
             raise error
         advance(20)
-        return grpc_deadline.UnaryDeadlineInterceptor().intercept_unary_unary(
-            continuation, SimpleNamespace(timeout=None), 'never')
+        return UnaryDeadlineInterceptor().intercept_unary_unary(
+            continuation, SimpleNamespace(method='/service/read', timeout=None), 'never')
 
     method = Mock(side_effect=retry)
-    with grpc_deadline.read_deadline(30):
+    with read_budget.read_deadline(30):
         with pytest.raises(TimeoutError) as raised:
             call_api(method)
     assert raised.value.__cause__ is error
@@ -377,7 +378,7 @@ def test_scoped_transport_error_retains_identity_at_deadline(budget_time, quota_
         raise error
 
     method = Mock(side_effect=fail)
-    with grpc_deadline.read_deadline(30):
+    with read_budget.read_deadline(30):
         with pytest.raises(invest.RequestError) as raised:
             call_api(method)
     assert raised.value is error

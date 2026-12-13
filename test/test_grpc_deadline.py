@@ -9,7 +9,7 @@ import grpc
 import pytest
 
 from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
-from autorepeater import grpc_deadline
+from autorepeater import read_budget
 from autorepeater import runner as runner_module
 from autorepeater.strategy_contract import PreparedStrategy
 from scripts import check_imoex_strategy as calibration
@@ -116,9 +116,9 @@ def test_actual_grpc_channel_applies_timeout_and_leaves_stream_alone(stream_time
 def test_invalid_read_budget_does_not_install_scope(timeout):
     """Reject invalid durations before installing a deadline in this context."""
     with pytest.raises(ValueError, match='timeout'):
-        with grpc_deadline.read_deadline(timeout):
+        with read_budget.read_deadline(timeout):
             pytest.fail('invalid budget entered')
-    assert grpc_deadline.remaining_read_timeout() is None
+    assert read_budget.remaining_read_timeout() is None
 
 
 @pytest.mark.parametrize('default,explicit,remaining,expected', [
@@ -128,11 +128,11 @@ def test_invalid_read_budget_does_not_install_scope(timeout):
 def test_scoped_timeout_uses_smallest_limit(monkeypatch, default, explicit, remaining, expected):
     """A scope only tightens existing default and explicit unary deadlines."""
     now = [100.0]
-    monkeypatch.setattr(grpc_deadline, 'monotonic', lambda: now[0], raising=False)
+    monkeypatch.setattr(read_budget, 'monotonic', lambda: now[0])
     details = Details('/service/read', explicit, (('key', 'value'),), object(),
                       True, grpc.Compression.Gzip)
     continuation = Mock(return_value='response')
-    with grpc_deadline.read_deadline(30):
+    with read_budget.read_deadline(30):
         now[0] += 30 - remaining
         assert UnaryDeadlineInterceptor(default).intercept_unary_unary(
             continuation, details, 'request') == 'response'
@@ -145,67 +145,67 @@ def test_scoped_timeout_uses_smallest_limit(monkeypatch, default, explicit, rema
 def test_multiple_unary_reads_share_absolute_deadline(monkeypatch):
     """Later RPCs receive only the remainder; no new RPC starts at exactly 30s."""
     clock = iter([100, 100, 110, 129.5, 130])
-    monkeypatch.setattr(grpc_deadline, 'monotonic', lambda: next(clock), raising=False)
+    monkeypatch.setattr(read_budget, 'monotonic', lambda: next(clock))
     continuation = Mock(return_value='response')
     interceptor = UnaryDeadlineInterceptor()
     details = Details('/service/read', None, None, None, None, None)
-    with grpc_deadline.read_deadline(30):
+    with read_budget.read_deadline(30):
         for _ in range(3):
             assert interceptor.intercept_unary_unary(continuation, details, None) == 'response'
         with pytest.raises(TimeoutError, match='^SDK read deadline expired$') as raised:
             interceptor.intercept_unary_unary(continuation, details, None)
     assert raised.value.__cause__ is None
     assert [item.args[0].timeout for item in continuation.call_args_list] == [10, 10, 0.5]
-    assert grpc_deadline.remaining_read_timeout() is None
+    assert read_budget.remaining_read_timeout() is None
 
 
 @pytest.mark.parametrize('failure', [RuntimeError, KeyboardInterrupt])
 def test_nested_deadlines_restore_parent_and_finally_clear_scope(monkeypatch, failure):
     """A longer child cannot extend the parent, even when unwinding an exception."""
     now = [100.0]
-    monkeypatch.setattr(grpc_deadline, 'monotonic', lambda: now[0], raising=False)
+    monkeypatch.setattr(read_budget, 'monotonic', lambda: now[0])
     with pytest.raises(failure):
-        with grpc_deadline.read_deadline(30):
+        with read_budget.read_deadline(30):
             now[0] = 105
-            with grpc_deadline.read_deadline(100):
-                assert grpc_deadline.remaining_read_timeout() == 25
+            with read_budget.read_deadline(100):
+                assert read_budget.remaining_read_timeout() == 25
             with pytest.raises(ValueError, match='inner failure'):
-                with grpc_deadline.read_deadline(2):
+                with read_budget.read_deadline(2):
                     now[0] = 106
-                    assert grpc_deadline.remaining_read_timeout() == 1
+                    assert read_budget.remaining_read_timeout() == 1
                     raise ValueError('inner failure')
-            assert grpc_deadline.remaining_read_timeout() == 24
+            assert read_budget.remaining_read_timeout() == 24
             raise failure()
-    assert grpc_deadline.remaining_read_timeout() is None
-    with grpc_deadline.read_deadline(7):
-        assert grpc_deadline.remaining_read_timeout() == 7
-    assert grpc_deadline.remaining_read_timeout() is None
+    assert read_budget.remaining_read_timeout() is None
+    with read_budget.read_deadline(7):
+        assert read_budget.remaining_read_timeout() == 7
+    assert read_budget.remaining_read_timeout() is None
 
 
 def test_contexts_keep_deadlines_isolated(monkeypatch):
     """A child context inherits its deadline but cannot change its parent's value."""
-    monkeypatch.setattr(grpc_deadline, 'monotonic', lambda: 100, raising=False)
+    monkeypatch.setattr(read_budget, 'monotonic', lambda: 100)
 
     def child():
-        assert grpc_deadline.remaining_read_timeout() == 30
-        with grpc_deadline.read_deadline(2):
-            assert grpc_deadline.remaining_read_timeout() == 2
+        assert read_budget.remaining_read_timeout() == 30
+        with read_budget.read_deadline(2):
+            assert read_budget.remaining_read_timeout() == 2
 
-    with grpc_deadline.read_deadline(30):
+    with read_budget.read_deadline(30):
         copy_context().run(child)
-        assert Context().run(grpc_deadline.remaining_read_timeout) is None
-        assert grpc_deadline.remaining_read_timeout() == 30
-    assert grpc_deadline.remaining_read_timeout() is None
+        assert Context().run(read_budget.remaining_read_timeout) is None
+        assert read_budget.remaining_read_timeout() == 30
+    assert read_budget.remaining_read_timeout() is None
 
 
 def test_expired_parent_cannot_be_reopened_by_nested_scope(monkeypatch):
     """A child cannot restart an exhausted budget."""
     now = [100.0]
-    monkeypatch.setattr(grpc_deadline, 'monotonic', lambda: now[0], raising=False)
+    monkeypatch.setattr(read_budget, 'monotonic', lambda: now[0])
     continuation = Mock()
-    with grpc_deadline.read_deadline(30):
+    with read_budget.read_deadline(30):
         now[0] = 131
-        with grpc_deadline.read_deadline(30):
+        with read_budget.read_deadline(30):
             with pytest.raises(TimeoutError, match='^SDK read deadline expired$'):
                 UnaryDeadlineInterceptor().intercept_unary_unary(
                     continuation, Details('/s/read', None, None, None, None, None), None)
@@ -215,13 +215,13 @@ def test_expired_parent_cannot_be_reopened_by_nested_scope(monkeypatch):
 def test_actual_grpc_channel_honors_scope_without_intercepting_streams(monkeypatch):
     """An expired read scope stops unary transport but never bounds a stream."""
     now = [100.0]
-    monkeypatch.setattr(grpc_deadline, 'monotonic', lambda: now[0], raising=False)
+    monkeypatch.setattr(read_budget, 'monotonic', lambda: now[0])
     channel = Mock(spec=grpc.Channel)
     channel.unary_unary.return_value.with_call.return_value = ('response', Mock(spec=grpc.Call))
     channel.unary_stream.return_value.return_value = iter(['event'])
     intercepted = grpc.intercept_channel(channel, UnaryDeadlineInterceptor())
     unary = intercepted.unary_unary('/service/read')
-    with grpc_deadline.read_deadline(4):
+    with read_budget.read_deadline(4):
         assert unary.with_call('request')[0] == 'response'
         assert channel.unary_unary.return_value.with_call.call_args.kwargs['timeout'] == 4
         now[0] = 104

@@ -2,12 +2,14 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal as D
-from test.test_strategy_build_plan import leaf as strategy_leaf
+import logging
 from test.test_order_plan import destination, leaf, rules
+from test.test_strategy_build_plan import leaf as strategy_leaf
 from unittest.mock import create_autospec
 
 import pytest
 
+from autorepeater.cash_facts import MoneyAmount, OrderAmounts
 from autorepeater.execution import (
     ExecutionReceipt, ExecutionState, OrderExecutionError, OrderExecutor,
     OrderNotSubmittedError, execute_plan,
@@ -49,19 +51,24 @@ def explicit_order(target, snapshot, trade_rules):
     context, unassigned = prepare_strategy_context(
         profile, snapshot, quantity_facts=QuantityFacts(NOW, True))
     strategy = replace(leaf(sell=True), budget=D(0), target=TargetPortfolio(target, {}),
-                       positions=context.positions, explicit_quantities=True)
-    plan, ownership, _ = finalize_strategy_plan(strategy, context, unassigned, snapshot)
+                       positions=context.positions)
+    plan, ownership, _ = finalize_strategy_plan(
+        strategy, context, unassigned, snapshot, profile=profile)
     return build_order_plan(plan, snapshot, ownership, context.marks, trade_rules)
 
 
-@pytest.mark.parametrize('cash', [{}, {'rub': D(0)}, {'rub': D(-20)}])
-def test_futures_buy_does_not_depend_on_cash(cash):
+@pytest.mark.parametrize('cash,pool', [
+    ({}, D(0)), ({'rub': D(0)}, D(0)), ({'rub': D(-20)}, D(0)), ({'rub': D(15)}, D(15)),
+])
+def test_futures_buy_does_not_depend_on_cash(cash, pool):
     """All configured lots reach the preview without cash marks or a buy cap."""
     plan = explicit_order({'F': D(20)}, replace(destination(), available_cash=cash),
                           {'F': future_rule()})
     assert [(item.uid, item.lots, item.lot_size) for item in plan.buys] == [('F', 10, 2)]
     assert not plan.sells
     assert plan.funding is None
+    assert plan.money == {(): pool}
+    assert plan.strategy.explicit_quantities
 
 
 @pytest.mark.parametrize('currency', ['rub', 'RUB'])
@@ -85,7 +92,8 @@ def test_ordinary_profile_keeps_future_holding_without_reassigning_or_valuing_it
     profile = AllocationProfile({'X': D(1)}, {'X': D(1)}, D(0))
     context, unassigned = prepare_strategy_context(profile, snapshot)
     strategy = replace(leaf(target={'X': D(2)}, sell=True), positions=context.positions)
-    plan, ownership, uids = finalize_strategy_plan(strategy, context, unassigned, snapshot)
+    plan, ownership, uids = finalize_strategy_plan(
+        strategy, context, unassigned, snapshot, profile=profile)
     assert uids == ['X']
     assert ownership == {(): {'F': D(7)}}
     order = build_order_plan(plan, snapshot, ownership, context.marks, rules('X'))
@@ -184,6 +192,46 @@ def test_execute_explicit_quantity_classifies_receipt_without_other_effects(
     assert not data.mock_calls
     assert not market.fx.mock_calls
     assert not market.securities.mock_calls
+
+
+def ordinary_buy_lots(snapshot):
+    """Read executable ordinary share lots from an independently observed snapshot."""
+    plan = build_order_plan(leaf(target={'X': D(10)}), snapshot, {(): snapshot.quantities},
+                            {'X': D(1)}, rules('X'))
+    return [intent.lots for intent in plan.buys]
+
+
+def test_future_sale_nominal_does_not_fund_share_purchase(caplog):
+    """Only the posted broker balance, including the actual fee, limits later share BUYs."""
+    securities = create_autospec(SecurityData, instance=True, spec_set=True)
+    securities.get_cash_currency.return_value = 'rub'
+    market = ExecutionMarket(create_autospec(FxData, instance=True, spec_set=True), securities)
+    executor = create_autospec(OrderExecutor, instance=True, spec_set=True)
+    data = create_autospec(ExecutionData, instance=True, spec_set=True)
+    start_rub, fee = D(4), D('2.50')
+    before = replace(destination({'F': D(2)}, cash=start_rub), portfolio=PortfolioSnapshot((
+        position('F', 2), position('RUB', start_rub, InstrumentType.CURRENCY))))
+    sell = explicit_order({'F': D(0)}, before, {'F': future_rule()})
+    amounts = OrderAmounts('F', 'SELL', 'sell', 1, MoneyAmount('rub', D(1000)),
+                           MoneyAmount('rub', fee))
+    receipt = ExecutionReceipt('F', 'SELL', 'sell', 'FILL', 1, 1, {}, amounts)
+    executor.submit_order.return_value = receipt
+    with caplog.at_level(logging.INFO):
+        outcome = market.execute('dst', sell, data, executor)
+    assert outcome.state == ExecutionState.FINISHED
+    assert outcome.receipts == (receipt,)
+    assert 'Confirmed futures commission: uid=F currency=rub amount=2.5' in caplog.text
+    executor.submit_order.assert_called_once_with('dst', sell.sells[0])
+    assert not data.mock_calls
+    assert not market.fx.mock_calls
+
+    after_rub = start_rub - fee
+    after = replace(destination(cash=after_rub), portfolio=PortfolioSnapshot((
+        position('RUB', after_rub, InstrumentType.CURRENCY),)))
+    assert signed_rub_balance(before, securities) == start_rub
+    assert signed_rub_balance(after, securities) == after_rub
+    assert ordinary_buy_lots(before) == [4]
+    assert ordinary_buy_lots(after) == [1]
 
 
 @pytest.mark.parametrize('error,reason', [

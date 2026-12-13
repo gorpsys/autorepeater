@@ -61,6 +61,8 @@ class InstrumentMatch:
     name: str
     instrument_type: InstrumentType
     class_code: str
+    reported_kind: InstrumentType | None = None
+    kind_conflict: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,7 +76,7 @@ class InstrumentInfo:  # pylint: disable=too-many-instance-attributes
     class_code: str
     lot: int
     currency: str
-    api_trade_available: bool
+    api_trade_available: bool | None
     buy_available: bool | None = None
     sell_available: bool | None = None
 

@@ -274,7 +274,7 @@ def model_plan(strategy: Strategy, snapshot: object, model: ExecutionData, *,
     profile = strategy.allocation_profile(snapshot)
     inputs, unassigned = prepare_strategy_context(profile, state)
     plan = _plan_with_diagnostics(strategy, snapshot, inputs, diagnostics)
-    plan, ownership, uids = finalize_strategy_plan(plan, inputs, unassigned, state)
+    plan, ownership, uids = finalize_strategy_plan(plan, inputs, unassigned, state, profile=profile)
     rules = model.get_trade_rules('MODEL', uids)
     return consume_steps(build_order_plan_steps(
         plan, state, ownership, inputs.marks, rules, funding=funding), reporting.emit_diagnostic)

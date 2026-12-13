@@ -30,13 +30,17 @@ def _resolve_neo(data: StrategyData, ticker: str) -> InstrumentInfo:
     for match in data.find_instruments(ticker):
         if match.ticker != ticker:
             continue
-        if match.instrument_type in (InstrumentType.SHARE, InstrumentType.ETF,
-                                     InstrumentType.BOND, InstrumentType.CURRENCY):
-            continue
-        if (isinstance(match.class_code, str) and match.class_code
+        if (isinstance(match.class_code, str) and match.class_code.strip()
                 and match.class_code != _NEO_CLASS):
             continue
-        if (match.instrument_type != InstrumentType.FUTURE or match.class_code != _NEO_CLASS
+        kind = match.reported_kind if match.reported_kind is not None else match.instrument_type
+        if match.kind_conflict and InstrumentType.FUTURE in (kind, match.instrument_type):
+            raise ValueError(f'NEO instrument {ticker}: conflicting search metadata')
+        if ((match.reported_kind is not None and kind != InstrumentType.FUTURE)
+                or kind in (InstrumentType.SHARE, InstrumentType.ETF,
+                            InstrumentType.BOND, InstrumentType.CURRENCY)):
+            continue
+        if (kind != InstrumentType.FUTURE or match.class_code != _NEO_CLASS
                 or not isinstance(match.uid, str) or not match.uid.strip()):
             raise ValueError(f'NEO instrument {ticker}: incomplete search metadata')
         uids.add(match.uid)
@@ -47,8 +51,8 @@ def _resolve_neo(data: StrategyData, ticker: str) -> InstrumentInfo:
     identity = (info.uid, info.ticker, info.instrument_type, info.class_code)
     valid_lot = not isinstance(info.lot, bool) and isinstance(info.lot, int) and info.lot > 0
     rub_settlement = isinstance(info.currency, str) and info.currency.lower() == 'rub'
-    if (identity != (uid, ticker, InstrumentType.FUTURE, _NEO_CLASS) or not valid_lot
-            or not rub_settlement or not isinstance(info.api_trade_available, bool)):
+    if (identity != (uid, ticker, InstrumentType.FUTURE, _NEO_CLASS)
+            or not valid_lot or not rub_settlement):
         raise ValueError(f'NEO instrument {ticker}: incompatible metadata')
     return info
 
@@ -62,9 +66,13 @@ def _fresh_window(config: NeoConfig, now: datetime, side: Literal['BUY', 'SELL']
     return PositionWindow('SELL', close - timedelta(minutes=SELL_LEAD_MINUTES), close, False, False)
 
 
+def _position_side(held: Decimal) -> Literal['BUY', 'SELL']:
+    return 'BUY' if held == ZERO else 'SELL'
+
+
 def _position_target(config: NeoConfig, info: InstrumentInfo, held: Decimal, facts: QuantityFacts
                      ) -> tuple[TargetPortfolio, PositionWindow | None]:
-    side: Literal['BUY', 'SELL'] = 'BUY' if held == ZERO else 'SELL'
+    side = _position_side(held)
     window = facts.position_window or _fresh_window(config, facts.now, side)
     if window.side != side or facts.position_window is None and not window.allows(facts.now):
         return TargetPortfolio({}, {}, 'not_required'), None
@@ -113,6 +121,11 @@ class NeoStrategy:
             raise ValueError('NEO snapshot: expected instrument metadata')
         return self.initial_profile
 
+    def position_window(self, now: datetime, held: Decimal) -> PositionWindow | None:
+        """Expose the needed side and its window before orchestration reads trade rules."""
+        window = _fresh_window(self.config, now, _position_side(held))
+        return window if window.allows(now) else None
+
     def build_plan(self, snapshot: object, context: StrategyContext) -> StrategyPlan:
         """Select one side or one coverage candidate using only the supplied facts."""
         if not isinstance(snapshot, InstrumentInfo):
@@ -132,7 +145,7 @@ class NeoStrategy:
                                     False, target.empty_reason or 'neo_quantity', None, None)
         return StrategyPlan(
             context.path, context.budget, target, ZERO, decision, (), {}, context.positions,
-            explicit_quantities=self.initial_profile.explicit_quantities, position_window=window)
+            position_window=window)
 
     def event_accounts(self, dst_account_id: str) -> tuple[str, ...]:
         """Watch the configured destination only."""

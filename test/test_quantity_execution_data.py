@@ -121,6 +121,43 @@ def test_money_snapshot_keeps_future_ownership_outside_money(reads):
     assert snapshot.marks == {'uid': D(5)}
 
 
+@pytest.mark.parametrize('kind', ['cash', 'incomplete_cash', 'different_mark', 'same_mark'])
+def test_quantity_snapshot_checks_all_duplicate_trading_rows(reads, kind):
+    """A currency row or a conflicting mark cannot validate matching security ownership."""
+    client, _, adapter = reads
+    first, second = [quantity_row('uid', 'share') for _ in range(2)]
+    first.current_price = sdk.MoneyValue(currency='rub', units=5, nano=1)
+    second.current_price = sdk.MoneyValue(
+        currency='RUB', units=5, nano=2 if kind == 'different_mark' else 1)
+    if kind in ('cash', 'incomplete_cash'):
+        second.instrument_type = 'currency'
+        if kind == 'incomplete_cash':
+            second.quantity = None
+    client.operations.get_portfolio.return_value = sdk.PortfolioResponse(positions=[second, first])
+    snapshot = adapter.get_destination('account', explicit_quantities=True, position_uid='f')
+    assert snapshot.ownership_confirmed is (kind == 'same_mark')
+    if snapshot.ownership_confirmed:
+        assert snapshot.quantities == {'uid': D(2)}
+
+
+@pytest.mark.parametrize('complete', [True, False])
+def test_availability_enriches_only_the_given_confirmed_snapshot(reads, complete):
+    """No portfolio reread is needed, and incomplete ownership skips GetPositions."""
+    client, _, adapter = reads
+    client.operations.get_portfolio.return_value = sdk.PortfolioResponse(
+        positions=[quantity_row('f', 'futures')] if complete else None)
+    base = adapter.get_destination('account', explicit_quantities=True, position_uid='f')
+    client.operations.get_positions.return_value.futures = [
+        sdk.PositionsFutures(instrument_uid='f', balance=1, blocked=0)]
+    enriched = adapter.with_availability('account', base, position_uid='f')
+    assert enriched.portfolio is base.portfolio
+    assert enriched.quantities is base.quantities
+    assert enriched.available_quantities == ({'f': D(1)} if complete else {})
+    assert enriched.available_cash == ({'rub': D(120)} if complete else {})
+    client.operations.get_portfolio.assert_called_once_with(account_id='account')
+    assert client.operations.get_positions.call_count == int(complete)
+
+
 @pytest.mark.parametrize('case', ['empty', 'new', 'partial', 'incompatible',
                                   'duplicate', 'incomplete', 'missing_fields'])
 def test_explicit_order_list_uses_only_the_orders_endpoint(reads, case):
@@ -207,3 +244,25 @@ def test_explicit_trade_status_keeps_deadline_and_identity_errors(reads, case):
         status.return_value.instrument_uid = 'another'
     with pytest.raises(TimeoutError if case == 'timeout' else ValueError):
         adapter.get_trade_rules('account', ['uid'], side='SELL')
+
+
+@pytest.mark.parametrize('missing', ['metadata_api', 'status_api', 'bestprice'])
+def test_unknown_permissions_keep_explicit_trade_identity(reads, missing):
+    """Incomplete admission defers the NEO action while ordinary rules stay strict."""
+    client, data, adapter = reads
+    data.get_instrument.return_value = replace(
+        data.get_instrument.return_value, instrument_type=InstrumentType.FUTURE,
+        class_code='SPBDMFUT', sell_available=True,
+        api_trade_available=None if missing == 'metadata_api' else True)
+    status = client.market_data.get_trading_status.return_value
+    if missing == 'status_api':
+        status.api_trade_available_flag = None
+    if missing == 'bestprice':
+        status.bestprice_order_available_flag = None
+    rule = adapter.get_trade_rules('account', ['uid'], side='SELL')['uid']
+    assert (rule.instrument_type, rule.class_code, rule.lot, rule.currency) == (
+        InstrumentType.FUTURE, 'SPBDMFUT', 10, 'rub')
+    assert not (rule.api_trade_available and rule.bestprice_order_available)
+    client.orders.get_max_lots.assert_not_called()
+    with pytest.raises(ValueError):
+        adapter.get_trade_rules('account', ['uid'])

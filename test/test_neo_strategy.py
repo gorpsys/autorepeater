@@ -130,6 +130,9 @@ def test_reject_invalid_configs(raw):
 
 @pytest.mark.parametrize('extra', [replace(match(), uid='second'),
                                    replace(match(), class_code=''),
+                                   replace(match(), class_code=' '),
+                                   replace(match(), uid='second', kind_conflict=True,
+                                           reported_kind=InstrumentType.OTHER),
                                    replace(match(), instrument_type=InstrumentType.OTHER),
                                    replace(match(), uid='')])
 def test_incomplete_or_ambiguous_match(extra):
@@ -144,7 +147,7 @@ def test_incomplete_or_ambiguous_match(extra):
 
 @pytest.mark.parametrize('changes', [
     {'lot': True}, {'lot': 0}, {'currency': 'USD'}, {'uid': 'other'},
-    {'class_code': 'other'}, {'ticker': 'other'}, {'api_trade_available': None},
+    {'class_code': 'other'}, {'ticker': 'other'},
 ])
 def test_recheck_instrument_metadata(changes):
     """Full instrument facts have to agree with the only eligible match."""
@@ -154,6 +157,19 @@ def test_recheck_instrument_metadata(changes):
     data.get_instrument.return_value = replace(instrument(), **changes)
     with pytest.raises(ValueError, match='NEO instrument'):
         strategy.load_snapshot(data)
+
+
+def test_identity_does_not_depend_on_trade_permission_or_other_reported_kind():
+    """A known option is excluded even if its class is missing, and API permission can wait."""
+    strategy = NeoStrategy(validate_neo_config(CONFIG))
+    data = create_autospec(StrategyData, instance=True, spec_set=True)
+    option = replace(match(), uid='option', class_code='', instrument_type=InstrumentType.OTHER,
+                     reported_kind=InstrumentType.OTHER)
+    data.find_instruments.return_value = [option, match()]
+    expected = replace(instrument(), api_trade_available=None)
+    data.get_instrument.return_value = expected
+
+    assert strategy.load_snapshot(data) == expected
 
 
 @pytest.mark.parametrize('now, held, expected, side', [
@@ -172,7 +188,7 @@ def test_position_window_boundaries(now, held, expected, side):
     inputs = context(QuantityFacts(now, position=True), position('neo', held))
     plan = strategy.build_plan(instrument(), inputs)
     assert plan.target.quantities == expected
-    assert plan.explicit_quantities
+    assert not plan.explicit_quantities  # Pass planning binds the allocation profile.
     assert plan.target.empty_reason == (None if side else 'not_required')
     if side:
         assert plan.position_window.side == side

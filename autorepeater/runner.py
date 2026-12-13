@@ -11,7 +11,7 @@ from t_tech.invest.sandbox.client import SandboxClient
 from t_tech.invest.services import Services
 
 from autorepeater.execution import ExecutionOutcome
-from autorepeater.grpc_deadline import UnaryDeadlineInterceptor, read_deadline
+from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
 from autorepeater.quantity_pass import QuantityTiming
 from autorepeater.repeater import AutoRepeater
 from autorepeater.tinvest_account_overview import print_all_portfolio
@@ -119,7 +119,6 @@ class Runner:
         autorepeater = AutoRepeater(self.strategy, data, TInvestExecutionData(client, data),
                                     TInvestOrderExecutor(client), market=market,
                                     diagnostics=self.diagnostics, quantity_timing=QuantityTiming(
-                                        self.params.calendar_clock, self.remaining_time_millis,
-                                        read_deadline))
+                                        self.params.calendar_clock, self.remaining_time_millis))
         autorepeater.set_debug(self.params.debug)
         return autorepeater

@@ -336,7 +336,7 @@ def prepare_order_preview(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
                 area.setdefault(uid, quantity)
     _validate_inputs(strategy, snapshot, ownership, marks, rules)
     if strategy.explicit_quantities:
-        return ownership, {strategy.path: ZERO}
+        return ownership, {strategy.path: max(ZERO, snapshot.available_cash.get('rub', ZERO))}
     monetary_marks = _monetary_marks(snapshot, marks, rules)
     cash = initial_rub_cash_pools(
         snapshot, rules, spending_limits(strategy, ownership, monetary_marks))

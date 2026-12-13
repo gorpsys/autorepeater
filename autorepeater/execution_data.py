@@ -96,6 +96,10 @@ class ExecutionData(Protocol):
                         need_available: bool = False) -> ExecutionSnapshot:
         """Read a fresh destination, including readiness and physical limits."""
 
+    def with_availability(self, account_id: str, snapshot: ExecutionSnapshot, *,
+                          position_uid: str | None = None) -> ExecutionSnapshot:
+        """Read available cash and free positions without replacing confirmed holdings."""
+
     def get_trade_rules(self, account_id: str, uids: Sequence[str], *,
                         side: str | None = None) -> dict[str, TradeRules]:
         """Read current own caps and API/BESTPRICE permissions per instrument."""

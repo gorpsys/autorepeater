@@ -15,14 +15,14 @@ from autorepeater.execution_data import (
     ActiveOrder, ExecutionDataError, ExecutionSnapshot, TradeRules,
 )
 from autorepeater.logging_config import logger
-from autorepeater.order_plan import available_sell_lots, build_order_plan
-from autorepeater.pass_planning import (
-    finalize_strategy_plan, prepare_strategy_context, signed_rub_balance,
-)
+from autorepeater.order_plan import available_sell_lots
+from autorepeater.pass_planning import QuantityPreparation, signed_rub_balance
 from autorepeater.quantity_sales import choose_coverage, gross_proceeds
-from autorepeater.strategy_contract import iter_strategy_plan, iter_strategy_snapshot
+from autorepeater.read_budget import read_deadline
+from autorepeater.strategy_contract import iter_strategy_snapshot
 from autorepeater.strategy_data import DataAccessError, InstrumentInfo, InstrumentType
 from autorepeater.strategy_plan import ZERO, CoverageCandidate, QuantityFacts, exact_sum
+from autorepeater.submission_guard import SubmissionGuardError
 from autorepeater.valuation import SaleFeeEstimate, SellQuote
 
 if TYPE_CHECKING:
@@ -42,7 +42,7 @@ class QuantityTiming:
 
     clock: Callable[[], datetime] | None = None
     remaining_time_millis: Callable[[], int | float] | None = None
-    read_scope: Callable[[float], AbstractContextManager] = nullcontext
+    read_scope: Callable[[float], AbstractContextManager] = read_deadline
 
     def calendar(self) -> datetime:
         """Use one calendar source for both planning and final admission."""
@@ -59,12 +59,20 @@ class QuantityTiming:
         return milliseconds / 1000 - _REPORT_SECONDS
 
 
-class _StopPass(Exception):
+class _StopPass(SubmissionGuardError):
     """An explicit guard has prohibited any further orders in this invocation."""
 
+    def __init__(self, reason: str, *, rejection_reason: str | None = None) -> None:
+        super().__init__(reason)
+        self.rejection_reason = rejection_reason
 
-class _Reprepare(Exception):
+
+class _Reprepare(SubmissionGuardError):
     """A pure final check expired before an order RPC began."""
+
+
+class _SettlementExpired(Exception):
+    """The settlement interval expired within the working deadline."""
 
 
 class _OwnershipError(ValueError):
@@ -126,6 +134,7 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         self.position_reason = 'not_required'
         self.coverage_reason = 'not_required'
         self.last_error = None
+        self.last_rejection_reason = None
         self.receipts = []
         self.last_rub = None
         self.rub = None
@@ -153,7 +162,10 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
                     raise ValueError('explicit quantity instrument or allocation profile changed')
                 return self._run_orders()
         except _StopPass as error:
-            return ExecutionOutcome.stopped(self.stage, str(error), self.receipts)
+            if self.engine.debug:
+                logger.info('Explicit preview stopped: stage=%s reason=%s', self.stage, error)
+            return ExecutionOutcome.stopped(self.stage, str(error), self.receipts,
+                                            rejection_reason=error.rejection_reason)
         except _OwnershipError as error:
             if not self.receipts:
                 raise
@@ -168,17 +180,25 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
             raise _StopPass('deadline')
         return remaining
 
-    def _read(self, stage, reader, *args, **kwargs):
-        self.stage = stage
+    def _check_read_time(self, interval=None):
         self._check_time()
+        if interval is not None and monotonic() >= interval:
+            raise _SettlementExpired
+
+    def _read(self, stage, reader, *args, interval=None, **kwargs):
+        self.stage = stage
+        self._check_read_time(interval)
         try:
             result = reader(*args, **kwargs)
         except TimeoutError as error:
+            self._check_read_time(interval)
+            if interval is not None:
+                raise ExecutionDataError('settlement read timed out') from error
             raise _StopPass('deadline') from error
         except _READ_ERRORS:
-            self._check_time()
+            self._check_read_time(interval)
             raise
-        self._check_time()
+        self._check_read_time(interval)
         return result
 
     def _orders(self) -> None:
@@ -192,37 +212,45 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         if orders:
             raise _StopPass('active_order')
 
-    def _read_destination(self, *, need_available: bool) -> ExecutionSnapshot:
+    def _read_destination(self, interval=None) -> ExecutionSnapshot:
         sample = self._read(
             'ownership', self.data.get_destination, self.account_id, explicit_quantities=True,
-            position_uid=self.instrument.uid, need_available=need_available)
+            position_uid=self.instrument.uid, need_available=False, interval=interval)
         if not isinstance(sample, ExecutionSnapshot):
             raise ValueError('explicit quantity ownership snapshot required')
         if sample.ownership_confirmed and any(value < ZERO for value in sample.quantities.values()):
             raise _OwnershipError('short_position')
         return sample
 
-    def _refresh(self, *, need_available: bool) -> ExecutionSnapshot:
+    def _refresh(self) -> ExecutionSnapshot:
         self.destination = None
+        self.available = False
         while True:
             try:
-                sample = self._read_destination(need_available=need_available)
+                sample = self._read_destination()
             except _OwnershipError:
                 raise
             except _READ_ERRORS as error:
                 raise _StopPass('ownership_unconfirmed') from error
             if sample.ownership_confirmed:
-                self.destination, self.available = sample, need_available
+                self.destination = sample
                 return sample
             self._pause(self.deadline)
+
+    def _load_availability(self):
+        if not self.available:
+            self.destination = self._read(
+                'availability', self.data.with_availability, self.account_id, self.destination,
+                position_uid=self.instrument.uid)
+            self.available = True
 
     def _pause(self, deadline):
         sleep(max(0, min(execution.SETTLEMENT_RETRY_INTERVAL, deadline - monotonic())))
 
-    def _confirmed_rub(self):
+    def _confirmed_rub(self, sample=None, *, interval=None):
         self.rub = self._read(
-            'coverage', signed_rub_balance, self.destination, self.market.securities,
-            position_uid=self.instrument.uid)
+            'coverage', signed_rub_balance, self.destination if sample is None else sample,
+            self.market.securities, position_uid=self.instrument.uid, interval=interval)
         if self.rub is not None and (self.rub < ZERO or self.last_rub is not None):
             self.last_rub = self.rub
         return self.rub
@@ -238,14 +266,12 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         rule = rules.get(uid) if isinstance(rules, dict) else None
         return rule if isinstance(rule, TradeRules) else None
 
-    def _make_plan(self, facts):
-        context, unassigned = prepare_strategy_context(
-            self.profile, self.destination, quantity_facts=facts)
-        plan = consume_steps(iter_strategy_plan(
-            self.engine.strategy, self.instrument, context, diagnostics=self.engine.diagnostics),
-            reporting.emit_diagnostic)
-        plan, ownership, _ = finalize_strategy_plan(plan, context, unassigned, self.destination)
-        return plan, ownership, context.marks
+    def _make_plan(self, facts, rules):
+        quantity = QuantityPreparation(
+            self.destination, self.instrument, self.profile, facts, rules)
+        plan, _ = self.engine._prepare_orders(  # pylint: disable=protected-access
+            self.account_id, None, quantity=quantity)
+        return plan, plan.strategy.target.empty_reason
 
     def _position_rule(self, *, cached):
         uid, side = self.instrument.uid, self.window.side
@@ -259,30 +285,33 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         if (rule is None or rule.instrument_type != InstrumentType.FUTURE
                 or rule.class_code != self.instrument.class_code or rule.currency.lower() != 'rub'):
             raise _StopPass('position_identity_unconfirmed')
-        if not (self.window.allows(self.timing.calendar()) and rule.lot == self.instrument.lot
-                and rule.api_trade_available and rule.bestprice_order_available):
+        valid_lot = (isinstance(rule.lot, int) and not isinstance(rule.lot, bool)
+                     and rule.lot == self.instrument.lot)
+        if not (self.window.allows(self.timing.calendar()) and valid_lot
+                and rule.api_trade_available is True and rule.bestprice_order_available is True):
             return rule, 'position_unavailable'
-        allowed = rule.buy_available if side == 'BUY' else (
-            rule.sell_available and available_sell_lots(self.destination, uid, rule) > 0)
+        if side == 'BUY':
+            allowed = rule.buy_available is True
+        elif rule.sell_available is True:
+            self._load_availability()
+            allowed = (available_sell_lots(self.destination, uid, rule) > 0
+                       and self.window.allows(self.timing.calendar()))
+        else:
+            allowed = False
         return rule, None if allowed else 'position_unavailable'
 
     def _prepare_position(self):
-        facts = QuantityFacts(self.timing.calendar(), True, position_window=self.window)
-        proposed, _, _ = self._make_plan(facts)
-        self.window = self.window or proposed.position_window
+        now = self.timing.calendar()
+        uid = self.instrument.uid
         if self.window is None:
-            return None, proposed.target.empty_reason
-        if self.window.side == 'SELL' and not self.available and proposed.target.quantities:
-            self._refresh(need_available=True)
+            window_for = getattr(self.engine.strategy, 'position_window')
+            self.window = window_for(now, self.destination.quantities.get(uid, ZERO))
+        if self.window is None:
+            return self._make_plan(QuantityFacts(now, True, position_allowed=False), {})
         rule, reason = self._position_rule(cached=True)
-        if reason is not None:
-            return None, reason
-        rules = {self.instrument.uid: rule}
-        plan, ownership, marks = self._make_plan(replace(
-            facts, now=self.timing.calendar(), position_window=self.window))
-        if not plan.target.quantities:
-            return None, plan.target.empty_reason
-        return build_order_plan(plan, self.destination, ownership, marks, rules), None
+        facts = QuantityFacts(self.timing.calendar(), True, position_allowed=reason is None,
+                              position_window=self.window)
+        return self._make_plan(facts, {uid: rule} if facts.position_allowed else {})
 
     def _quote(self, uid, rule):
         saved = self.quotes.get(uid)
@@ -344,19 +373,11 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         rub = self._confirmed_rub()
         if rub is None or rub >= ZERO:
             return None, 'cash_unknown' if rub is None else 'not_required'
-        if not self.available:
-            self._refresh(need_available=True)
-            rub = self._confirmed_rub()
-            if rub is None or rub >= ZERO:
-                return None, 'cash_unknown' if rub is None else 'not_required'
+        self._load_availability()
         candidates, rules, temporary = self._coverage_facts()
-        plan, ownership, marks = self._make_plan(QuantityFacts(
+        return self._make_plan(QuantityFacts(
             self.timing.calendar(), False, rub=rub, coverage=candidates,
-            coverage_temporary=temporary))
-        if not plan.target.quantities:
-            return None, plan.target.empty_reason
-        rules = {uid: rules[uid] for uid in plan.target.quantities}
-        return build_order_plan(plan, self.destination, ownership, marks, rules), None
+            coverage_temporary=temporary), rules)
 
     def _advance_position(self, reason):
         logger.info('Explicit position stage complete: %s', reason)
@@ -379,6 +400,7 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         rub = self._confirmed_rub()
         if rub is None or rub >= ZERO or rub != old_rub:
             return None
+        self._load_availability()
         uid = intent.uid
         rule = self._rule(uid, 'SELL', cached=False)
         if rule is None:
@@ -395,11 +417,12 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
     def _barrier(self, plan, intent):
         old_rub = self.rub
         self.rules.clear()
-        fresh = self._refresh(need_available=intent.side == 'SELL')
+        self._refresh()
         if self.position:
             rule = self._fresh_position(intent)
         else:
             rule = self._fresh_coverage(intent, old_rub)
+        fresh = self.destination
         if (rule is None or fresh.quantities != plan.snapshot.quantities
                 or _held_types(fresh) != _held_types(plan.snapshot)):
             return None
@@ -419,8 +442,10 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
     def _finish(self):
         if self.last_error is not None:
             if not self.receipts:
-                raise OrderExecutionError(self.last_error)
-            return ExecutionOutcome.stopped('submission', self.last_error, self.receipts)
+                raise OrderExecutionError(self.last_error,
+                                          rejection_reason=self.last_rejection_reason)
+            return ExecutionOutcome.stopped('submission', self.last_error, self.receipts,
+                                            rejection_reason=self.last_rejection_reason)
         if self.position_reason != 'not_required':
             return ExecutionOutcome.stopped('position', self.position_reason, self.receipts)
         if self.coverage_reason not in ('not_required', 'coverage_exhausted'):
@@ -436,32 +461,43 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         pieces = Decimal(receipt.lots_executed * intent.lot_size)
         expected = exact_sum((before, pieces if intent.side == 'BUY' else pieces.copy_negate()))
         self.destination = None
-        interval = monotonic() + execution.SETTLEMENT_TIMEOUT
+        self.available = False
+        timeout = min(self._check_time(), execution.SETTLEMENT_TIMEOUT)
+        interval = monotonic() + timeout if timeout > 0 else None
+        scope = self.timing.read_scope(timeout) if interval is not None else nullcontext()
+        with scope:
+            return self._reconcile_fill(intent, expected, rub, interval)
+
+    def _reconcile_fill(self, intent, expected, rub, interval):
         reason = 'unsettled_ownership'
-        while True:
-            sample = self._settlement_snapshot()
-            if sample is not None and sample.quantities.get(intent.uid, ZERO) == expected:
-                self.destination, self.available = sample, not self.position
-                if self.position:
+        try:
+            while True:
+                sample = self._settlement_snapshot(interval)
+                settled = sample is not None and sample.quantities.get(intent.uid, ZERO) == expected
+                reason = 'cash_unknown' if settled else 'unsettled_ownership'
+                if self.position and settled:
+                    self.destination = sample
                     return ('not_required' if intent.side == 'BUY' or expected == ZERO
                             else 'position_unavailable')
-                balance = self._confirmed_rub()
-                if balance is not None and balance > rub:
-                    return 'not_required'
-                reason = 'coverage_unavailable' if balance is not None else 'cash_unknown'
-            else:
-                reason = 'unsettled_ownership'
-            self._check_time()
-            remaining = interval - monotonic()
-            if remaining <= 0:
-                if reason == 'unsettled_ownership':
-                    raise _StopPass(reason)
-                return reason
-            self._pause(min(interval, self.deadline))
+                if not self.position and sample is not None:
+                    balance = self._confirmed_rub(sample, interval=interval)
+                    if settled and balance is not None:
+                        if balance > rub:
+                            self.destination = sample
+                            return 'not_required'
+                        reason = 'coverage_unavailable'
+                if interval is None:
+                    break
+                self._pause(interval)
+        except _SettlementExpired:
+            pass
+        if reason == 'unsettled_ownership':
+            raise _StopPass(reason)
+        return reason
 
-    def _settlement_snapshot(self):
+    def _settlement_snapshot(self, interval):
         try:
-            sample = self._read_destination(need_available=not self.position)
+            sample = self._read_destination(interval)
         except _OwnershipError:
             raise
         except _READ_ERRORS:
@@ -476,12 +512,13 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
             before_submit=lambda: self._before_submit(intent))
         self.receipts.extend(result.receipts)
         if result.reason in ('active_order', 'submission_uncertain', 'snapshot_not_ready'):
-            raise _StopPass(result.reason)
+            raise _StopPass(result.reason, rejection_reason=result.rejection_reason)
         if result.reason != 'submission_not_started':
             self.destination = None
         if result.reason in ('order_rejected', 'submission_not_started'):
             logger.error('Definite order rejection: %s', result.reason)
             self.last_error = result.reason
+            self.last_rejection_reason = result.rejection_reason
             reason = 'not_required'
         elif result.reason == 'filled':
             reason = self._terminal_fill(intent, result.receipts[0], before, rub)
@@ -495,12 +532,12 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         self.coverage_reason = reason
         self.rules.clear()
         self.quotes.clear()
-        return result.reason == 'filled' and reason == 'not_required'
+        return result.reason == 'filled' and reason == 'not_required' and self.rub < ZERO
 
     def _next_order(self):
         while True:
             if self.destination is None:
-                self._refresh(need_available=False)
+                self._refresh()
             self.stage = 'planning'
             plan, reason = self._prepare_position() if self.position else self._prepare_coverage()
             intents = () if plan is None else (*plan.sells, *plan.buys)
@@ -523,21 +560,21 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         while (next_order := self._next_order()) is not None:
             checked, intent = next_order
             try:
-                self._before_submit(intent)
-                logger.info('Explicit order: uid=%s side=%s lots=%s reason=%s debug=%s',
-                            intent.uid, intent.side, intent.lots, checked.strategy.decision.reason,
-                            self.engine.debug)
                 if self.engine.debug:
-                    self._before_submit(intent)
-                    if self.position:
+                    preview = self.market.execute(
+                        self.account_id, checked, self.data, self.engine.executor, dry_run=True,
+                        before_submit=lambda: self._before_submit(intent))
+                    if self.position and preview.reason == 'no_execution':
                         logger.info(
                             'Coverage depends on portfolio after the proposed position order')
-                    return ExecutionOutcome(ExecutionState.NOOP, 'planning', 'no_execution')
+                    return preview
                 if not self._send(checked, intent):
                     break
             except _Reprepare:
                 continue
         result = self._finish()
-        if self.engine.debug and result.state == ExecutionState.NOOP:
-            return ExecutionOutcome(ExecutionState.NOOP, 'planning', 'no_execution')
+        if self.engine.debug:
+            logger.info('Coverage preview: %s', self.coverage_reason)
+            if result.state == ExecutionState.NOOP:
+                return ExecutionOutcome(ExecutionState.NOOP, 'planning', 'no_execution')
         return result

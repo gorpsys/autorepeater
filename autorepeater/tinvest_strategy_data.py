@@ -6,6 +6,7 @@ from t_tech.invest import (
     Etf, Instrument, InstrumentIdType, InstrumentStatus, PortfolioPosition,
     PositionsStreamResponse, RequestError, Share,
 )
+from t_tech.invest.schemas import InstrumentType as SdkInstrumentType
 from t_tech.invest.services import Services
 
 from autorepeater.logging_config import logger
@@ -38,11 +39,14 @@ def _instrument_info(instrument: Share | Etf | Instrument,
     """Share/ETF catalogs and GetInstrumentBy expose the same full metadata fields."""
     buy = getattr(instrument, 'buy_available_flag', None)
     sell = getattr(instrument, 'sell_available_flag', None)
+    api = getattr(instrument, 'api_trade_available_flag', None)
+    if kind == InstrumentType.FUTURE and not isinstance(api, bool):
+        api = None
     return InstrumentInfo(
         uid=instrument.uid, ticker=instrument.ticker, name=instrument.name,
         instrument_type=kind, class_code=instrument.class_code,
         lot=instrument.lot, currency=instrument.currency,
-        api_trade_available=instrument.api_trade_available_flag,
+        api_trade_available=api,
         buy_available=buy if isinstance(buy, bool) else None,
         sell_available=sell if isinstance(sell, bool) else None)
 
@@ -75,13 +79,30 @@ def portfolio_entry(position: PortfolioPosition) -> PortfolioEntry:
     )
 
 
+def _search_kind(instrument, raw_kind: InstrumentType) -> tuple[InstrumentType | None, bool]:
+    sdk_kind = getattr(instrument, 'instrument_kind', None)
+    # These documented search types have no order-planning category of their own.
+    known_other = instrument.instrument_type in (
+        'sp', 'option', 'clearing_certificate', 'index', 'commodity', 'dfa')
+    if (not isinstance(sdk_kind, SdkInstrumentType)
+            or sdk_kind == SdkInstrumentType.INSTRUMENT_TYPE_UNSPECIFIED):
+        return (InstrumentType.OTHER if known_other else None), False
+    reported = _instrument_type(sdk_kind.name.removeprefix('INSTRUMENT_TYPE_').lower())
+    raw_known = known_other or raw_kind is not InstrumentType.OTHER
+    return reported, raw_known and reported is not raw_kind
+
+
 def instrument_matches(instruments) -> list[InstrumentMatch]:
     """Detach ordered search results without changing trading acceptance."""
-    return [InstrumentMatch(
-        uid=instrument.uid, ticker=instrument.ticker, name=instrument.name,
-        instrument_type=_instrument_type(instrument.instrument_type),
-        class_code=instrument.class_code,
-    ) for instrument in instruments]
+    matches = []
+    for instrument in instruments:
+        raw_kind = _instrument_type(instrument.instrument_type)
+        reported, conflict = _search_kind(instrument, raw_kind)
+        matches.append(InstrumentMatch(
+            uid=instrument.uid, ticker=instrument.ticker, name=instrument.name,
+            instrument_type=raw_kind, class_code=instrument.class_code,
+            reported_kind=reported, kind_conflict=conflict))
+    return matches
 
 
 class TInvestStrategyData:
@@ -178,7 +199,8 @@ class TInvestStrategyData:
             info = _instrument_info(instrument, _instrument_type(instrument.instrument_type))
             if self._instrument_cache is not None:
                 logger.info('Loaded instrument metadata by UID: %s (not in current catalogs)', uid)
-        if not isinstance(info.api_trade_available, bool):
+        if (not isinstance(info.api_trade_available, bool)
+                and info.instrument_type != InstrumentType.FUTURE):
             warn_metadata_failure(uid, info, 'api_availability_invalid')
             raise ValueError(f'instrument {uid}: api_trade_available_flag must be bool')
         if self._instrument_cache is not None:

@@ -1,4 +1,5 @@
 """Read SDK state using the unit/availability evidence in docs/execution-adapter.md."""
+from dataclasses import replace
 from decimal import Decimal
 
 from t_tech.invest import GetMaxLotsRequest, OrderExecutionReportStatus, RequestError
@@ -6,7 +7,7 @@ from t_tech.invest import GetMaxLotsRequest, OrderExecutionReportStatus, Request
 from autorepeater.execution_data import (
     AccountReadiness, ActiveOrder, ExecutionDataError, ExecutionSnapshot, TradeRules,
 )
-from autorepeater.grpc_deadline import read_deadline, remaining_read_timeout
+from autorepeater.read_budget import read_deadline, remaining_read_timeout
 from autorepeater.logging_config import logger as LOGGER
 from autorepeater.money import format_decimal, format_decimal_map
 from autorepeater.strategy_data import (
@@ -180,6 +181,21 @@ def _quantity_entry(raw, uid, kind):
         getattr(raw, 'blocked', None), blocked_lots)
 
 
+def _quantity_identity(raw, raw_kind, cash):
+    """Check duplicate trading marks without requiring a money valuation."""
+    kind = instrument_type(_text(raw_kind, 'portfolio instrument type'))
+    if cash or kind == InstrumentType.FUTURE:
+        return kind, None, None, None
+    price = getattr(raw, 'current_price', None)
+    currency = getattr(price, 'currency', '')
+    try:
+        mark = exact_quantity(price, 'portfolio current price')
+    except ValueError:
+        mark = None
+    return (kind, raw_kind if kind == InstrumentType.OTHER else None,
+            currency.lower() if isinstance(currency, str) else '', mark)
+
+
 def _quantity_portfolio(response, account_id, position_uid):
     """Accept a signed cash error independently of full, consistent traded holdings."""
     rows = getattr(response, 'positions', None)
@@ -193,8 +209,10 @@ def _quantity_portfolio(response, account_id, position_uid):
         cash = raw_kind == 'currency' and (position_uid is None or uid != position_uid)
         try:
             uid = _text(uid, 'portfolio UID')
-            entry = _quantity_entry(raw, uid,
-                                    instrument_type(_text(raw_kind, 'portfolio instrument type')))
+            identity = _quantity_identity(raw, raw_kind, cash)
+            if identities.setdefault(uid, identity) != identity:
+                complete = False
+            entry = _quantity_entry(raw, uid, identity[0])
         except ValueError:
             if cash:
                 cash_errors.append(uid if isinstance(uid, str) and uid else None)
@@ -203,10 +221,6 @@ def _quantity_portfolio(response, account_id, position_uid):
             continue
         entries.append(entry)
         if not cash:
-            identity = (entry.instrument_type, entry.currency.lower())
-            if uid in identities and identities[uid] != identity:
-                complete = False
-            identities[uid] = identity
             quantities[uid] = exact_sum((quantities.get(uid, ZERO), entry.quantity))
     return PortfolioSnapshot(tuple(entries)), quantities, complete, tuple(cash_errors)
 
@@ -354,16 +368,25 @@ class TInvestExecutionData:
         response = _read(self._client.operations.get_portfolio, account_id=account_id)
         portfolio, quantities, complete, cash_errors = _quantity_portfolio(
             response, account_id, position_uid)
-        cash, available = {}, {}
-        if complete and need_available:
-            try:
-                positions = _read(self._client.operations.get_positions, account_id=account_id)
-                cash, available = _remaining_positions(
-                    positions, account_id, portfolio, quantities, position_uid)
-            except ExecutionDataError:
-                LOGGER.info('Explicit-quantity sale availability could not be confirmed')
-        return ExecutionSnapshot(portfolio, ZERO, quantities, {}, cash, available, (), complete,
-                                 ownership_confirmed=complete, unconfirmed_cash_uids=cash_errors)
+        snapshot = ExecutionSnapshot(
+            portfolio, ZERO, quantities, {}, {}, {}, (), complete,
+            ownership_confirmed=complete, unconfirmed_cash_uids=cash_errors)
+        return (self.with_availability(account_id, snapshot, position_uid=position_uid)
+                if need_available else snapshot)
+
+    def with_availability(self, account_id, snapshot, *, position_uid=None):
+        """Read free lots and cash for the given complete ownership snapshot."""
+        _text(account_id, 'account_id')
+        if not snapshot.ownership_confirmed:
+            return snapshot
+        try:
+            positions = _read(self._client.operations.get_positions, account_id=account_id)
+            cash, available = _remaining_positions(
+                positions, account_id, snapshot.portfolio, snapshot.quantities, position_uid)
+        except ExecutionDataError:
+            LOGGER.info('Explicit-quantity sale availability could not be confirmed')
+            cash, available = {}, {}
+        return replace(snapshot, available_cash=cash, available_quantities=available)
 
     def get_trade_rules(self, account_id, uids, *, side=None):
         """Own money and position caps only; BESTPRICE is an explicit permission."""
@@ -380,7 +403,8 @@ class TInvestExecutionData:
             raise ValueError(f'instrument {uid}: metadata UID mismatch')
         lot = _trade_lot(info.lot, uid, explicit=side is not None)
         currency = _text(info.currency, f'instrument {uid}.currency')
-        metadata_api = _bool(info.api_trade_available, f'instrument {uid}.api_trade_available')
+        metadata_api = (info.api_trade_available is True if side is not None else
+                        _bool(info.api_trade_available, f'instrument {uid}.api_trade_available'))
         api, bestprice = self._trading_status(uid, allow_unavailable=side is not None)
         caps = (ZERO, 0, 0)
         if side is None:
@@ -411,11 +435,12 @@ class TInvestExecutionData:
             return False, False
         if getattr(status, 'instrument_uid', None) != uid:
             raise ValueError(f'instrument {uid}: trading status UID mismatch')
-        api = _bool(getattr(status, 'api_trade_available_flag', None),
-                    f'instrument {uid}.api_trade_available_flag')
-        bestprice = _bool(getattr(status, 'bestprice_order_available_flag', None),
-                          f'instrument {uid}.bestprice_order_available_flag')
-        return api, bestprice
+        api = getattr(status, 'api_trade_available_flag', None)
+        bestprice = getattr(status, 'bestprice_order_available_flag', None)
+        if allow_unavailable:
+            return api is True, bestprice is True
+        return (_bool(api, f'instrument {uid}.api_trade_available_flag'),
+                _bool(bestprice, f'instrument {uid}.bestprice_order_available_flag'))
 
     # pylint: disable-next=too-many-arguments,too-many-positional-arguments
     def _trade_caps(self, account_id, uid, currency, side, permissions):

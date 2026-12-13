@@ -9,7 +9,7 @@ from t_tech.invest import GetOperationsByCursorRequest, OperationState, Operatio
 
 from autorepeater.cash_facts import currency_code
 from autorepeater.execution import ExecutionOutcome, ExecutionState, SETTLEMENT_TIMEOUT
-from autorepeater.grpc_deadline import read_deadline
+from autorepeater.read_budget import read_deadline
 from autorepeater.runner import Runner, RunnerParams
 from autorepeater.strategies import prepare_strategy
 from autorepeater.strategy_contract import create_strategy
@@ -17,7 +17,7 @@ from autorepeater.strategy_data import InstrumentInfo, InstrumentType
 from autorepeater.strategy_plan import ZERO, exact_sum
 from autorepeater.tinvest_values import exact_quantity
 from e2e.test_sandbox import LiveCase, check, create_account
-from scripts.sandbox_lifecycle import SandboxFailure, safe_call
+from scripts.sandbox_lifecycle import SandboxFailure, safe_call, safe_neo_sandbox_order
 from scripts.sandbox_support import SandboxSession
 
 
@@ -145,9 +145,8 @@ def _wait_rub(session, account_id, uid, expected, *, opened=None):
 
 def _filled(runner, uid, side):
     """Keep the account disposable on a rejected, uncertain, or incomplete real order."""
-    outcome = safe_call(runner.run_sync)
-    failure = ('NEO sandbox setup did not fill a one-lot BUY after verified RUB deposit'
-               if side == 'BUY' else 'NEO sandbox did not fill a one-lot SELL')
+    outcome = safe_neo_sandbox_order(runner.run_sync, side=side)
+    failure = f'NEO sandbox did not fill a one-lot {side}'
     check(isinstance(outcome, ExecutionOutcome) and outcome.state == ExecutionState.FINISHED
           and len(outcome.receipts) == 1, failure)
     receipt = outcome.receipts[0]

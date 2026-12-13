@@ -36,9 +36,11 @@ SETTLEMENT_RETRY_INTERVAL = 2
 class OrderExecutionError(Exception):
     """Stop this pass; a submitted order may still execute later."""
 
-    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+    def __init__(self, message: str, *, request_id: str | None = None,
+                 rejection_reason: str | None = None) -> None:
         super().__init__(message)
         self.request_id = request_id
+        self.rejection_reason = rejection_reason
         self.confirmed_receipts: tuple[ExecutionReceipt, ...] | None = None
 
 
@@ -57,6 +59,7 @@ class ExecutionReceipt:  # pylint: disable=too-many-instance-attributes
     lots_executed: int
     cash: dict[str, Decimal]
     amounts: OrderAmounts | None = field(default=None, compare=False)
+    rejection_reason: str | None = field(default=None, compare=False)
 
 
 def confirmed_receipts_from_error(error: BaseException) -> tuple[ExecutionReceipt, ...] | None:
@@ -110,13 +113,15 @@ class ExecutionOutcome:
     stage: str
     reason: str
     receipts: tuple[ExecutionReceipt, ...] = ()
+    rejection_reason: str | None = field(default=None, compare=False)
 
     @classmethod
     def stopped(cls, stage: str, reason: str,
-                receipts: Sequence[ExecutionReceipt] = ()) -> 'ExecutionOutcome':
+                receipts: Sequence[ExecutionReceipt] = (), *,
+                rejection_reason: str | None = None) -> 'ExecutionOutcome':
         """A guard stops an empty pass or one that already had confirmed effects."""
         state = ExecutionState.PARTIAL if receipts else ExecutionState.DEFERRED
-        return cls(state, stage, reason, tuple(receipts))
+        return cls(state, stage, reason, tuple(receipts), rejection_reason)
 
 
 class OrderExecutor(Protocol):  # pylint: disable=too-few-public-methods
@@ -165,14 +170,16 @@ def execute_quantity_order(account_id: str, intent: OrderIntent,
     except (OrderExecutionError, TimeoutError) as error:
         reason = ('submission_not_started' if isinstance(error, OrderNotSubmittedError)
                   else 'submission_uncertain')
-        return ExecutionOutcome.stopped(stage, reason)
+        broker_reason = error.rejection_reason if isinstance(error, OrderExecutionError) else None
+        return ExecutionOutcome.stopped(stage, reason, rejection_reason=broker_reason)
     if not _quantity_receipt_matches(receipt, intent):
         return ExecutionOutcome.stopped(stage, 'submission_uncertain')
     executions = (receipt,) if receipt.lots_executed else ()
     if receipt.status in ('NEW', 'PARTIALLYFILL'):
         return ExecutionOutcome.stopped(stage, 'active_order', executions)
     if receipt.status == 'REJECTED':
-        return ExecutionOutcome.stopped(stage, 'order_rejected')
+        return ExecutionOutcome.stopped(stage, 'order_rejected',
+                                        rejection_reason=receipt.rejection_reason)
     if not executions:
         return ExecutionOutcome(ExecutionState.NOOP, stage, 'terminal_zero')
     return ExecutionOutcome(ExecutionState.FINISHED, stage, 'filled', executions)

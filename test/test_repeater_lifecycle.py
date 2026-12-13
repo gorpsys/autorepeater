@@ -18,7 +18,7 @@ from t_tech.invest import RequestError, schemas as sdk
 
 import handler as cloud
 from autorepeater import execution as execution_module
-from autorepeater import grpc_deadline, order_plan, repeater, reporting, runner, serverless
+from autorepeater import order_plan, read_budget, repeater, reporting, runner, serverless
 from autorepeater import tinvest_requests
 from autorepeater.cash_facts import SecurityQuote, SecurityQuoteUnit
 from autorepeater.execution import ExecutionReceipt, OrderExecutionError, OrderExecutor
@@ -883,14 +883,14 @@ def test_real_adapter_quota_shares_polling_budget_and_scope_ends_on_ready(
         sdk_runtime, clock, monkeypatch, quota_clears):
     """A quota sleep consumes the same 30s and normal financial reads have no scope."""
     client, _state = sdk_runtime
-    monkeypatch.setattr(grpc_deadline, 'monotonic', clock.monotonic)
+    monkeypatch.setattr(read_budget, 'monotonic', clock.monotonic)
     monkeypatch.setattr(tinvest_requests.time, 'sleep', clock.sleep)
     positions = client.operations.get_positions.side_effect
     quota = RequestError(StatusCode.RESOURCE_EXHAUSTED, 'private details', None)
     scopes = []
 
     def probe(**kwargs):
-        remaining = grpc_deadline.remaining_read_timeout()
+        remaining = read_budget.remaining_read_timeout()
         scopes.append(remaining)
         if remaining is not None:
             if (quota_clears and clock.now == 100) or (not quota_clears and clock.now == 125):
@@ -915,5 +915,5 @@ def test_real_adapter_quota_shares_polling_budget_and_scope_ends_on_ready(
         assert not client.instruments.mock_calls
         assert not client.market_data.mock_calls
         client.orders.get_max_lots.assert_not_called()
-    assert grpc_deadline.remaining_read_timeout() is None
+    assert read_budget.remaining_read_timeout() is None
     client.orders.post_order.assert_not_called()

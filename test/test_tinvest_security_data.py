@@ -74,6 +74,19 @@ def test_sell_quote_preserves_only_normalized_instrument_types():
         SellQuote(((D(89), 2),), D(0), NOW, instrument_type='share')
 
 
+def test_sale_fee_quota_rejection_does_not_retry(reads):
+    """A quota error makes one estimate unavailable without holding up other candidates."""
+    client, data = reads
+    quote = SellQuote(((D(10), 1),), D(0), NOW)
+    fee = client.orders.get_order_price
+    error = RequestError(StatusCode.RESOURCE_EXHAUSTED, '', ())
+    fee.side_effect = [error, sdk.GetOrderPriceResponse()]
+    with pytest.raises(DataAccessError) as raised:
+        data.estimate_sale_fee('account', 'uid', quote, 1)
+    assert raised.value.__cause__ is error
+    assert fee.call_count == 1
+
+
 @pytest.mark.parametrize('case', ['nonrub', 'stale', 'empty', 'bad_size', 'out_of_order'])
 def test_sell_quote_rejects_unconfirmed_depth(reads, case):
     """A missing RUB valuation or unusable book can defer just this security."""

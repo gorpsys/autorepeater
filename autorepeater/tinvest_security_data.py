@@ -13,11 +13,13 @@ from autorepeater.fx_data import (
     ORDER_BOOK_FUTURE_TOLERANCE, ORDER_BOOK_MAX_AGE_SECONDS, market_timestamp,
 )
 from autorepeater.fx_diagnostics import sdk_metadata_facts
+from autorepeater.read_budget import remaining_read_timeout
 from autorepeater.market_diagnostics import (
     BookTiming, diagnostic_operation, measure_stage, warn_book_failure,
 )
 from autorepeater.strategy_data import DataAccessError
 from autorepeater.strategy_plan import ZERO, exact_product, exact_sum
+from autorepeater.tinvest_diagnostics import call_once
 from autorepeater.tinvest_requests import call_api
 from autorepeater.tinvest_values import instrument_type
 from autorepeater.valuation import SaleFeeEstimate, SellQuote
@@ -147,7 +149,11 @@ class TInvestSecurityData:
         request = GetOrderPriceRequest(
             account_id=account_id, instrument_id=uid, price=Quotation(units=units, nano=nano),
             direction=OrderDirection.ORDER_DIRECTION_SELL, quantity=1)
-        response = _read(self._client.orders.get_order_price, request=request)
+        remaining_read_timeout()
+        try:
+            response = call_once(self._client.orders.get_order_price, request=request)
+        except RequestError as error:
+            raise DataAccessError('security data read failed') from error
         lots = getattr(response, 'lots_requested', None)
         if not isinstance(lots, int) or isinstance(lots, bool) or lots != 1:
             raise ValueError('sale estimate must describe exactly one API lot')

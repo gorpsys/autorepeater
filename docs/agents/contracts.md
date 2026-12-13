@@ -316,6 +316,10 @@ SDK читает GetPositions, GetOrders и блокировки GetPortfolio б
 оценки, источников стратегии, FX и GetMaxLots. Активны только NEW/PARTIALLYFILL;
 невалидные ответы не превращаются в not-ready.
 ExecutionSnapshot/TradeRules собственные деньги, позиции, caps и flags.
+Явный количественный проход подтверждает владение по GetPortfolio.
+Для продажи `with_availability` дополняет тот же снимок ответом GetPositions.
+Неполный торговый допуск откладывает позиционную заявку при подтверждённых
+метаданных инструмента. Покрытие по отрицательному RUB может продолжиться.
 SDK-преобразования подтверждены в [docs/execution-adapter.md](../execution-adapter.md).
 
 ## Финансовые правила
