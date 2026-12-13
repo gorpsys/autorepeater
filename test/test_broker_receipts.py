@@ -15,7 +15,9 @@ from t_tech.invest import (
 from t_tech.invest.services import OrdersService
 
 from autorepeater import execution as execution_module
-from autorepeater.execution import ExecutionReceipt, OrderExecutionError, execute_plan
+from autorepeater.execution import (
+    ExecutionReceipt, OrderExecutionError, OrderNotSubmittedError, execute_plan,
+)
 from autorepeater.execution_data import ExecutionData, ExecutionSnapshot, TradeRules
 from autorepeater.order_execution import TInvestOrderExecutor
 from autorepeater.order_intent import OrderIntent
@@ -197,6 +199,41 @@ def test_unknown_submission_keeps_request_context_without_retry(code, monkeypatc
     assert orders.mock_calls == [expected_call('submit_order')]
     assert factory.mock_calls == [call()]
     sleeper.assert_not_called()
+
+
+def test_explicit_quota_failure_never_resubmits():
+    """The broker may have accepted the order even when the RPC raises an error."""
+    executor, orders, _ = sdk_executor()
+    orders.post_order.side_effect = RequestError(StatusCode.RESOURCE_EXHAUSTED, '', {})
+    intent = OrderIntent('expected-uid', 'SELL', 2, 1, {(): Decimal(2)}, True)
+    with pytest.raises(OrderExecutionError, match='order submission failed'):
+        executor.submit_order('dst', intent)
+    assert orders.mock_calls == [expected_call('submit_order')]
+
+
+@pytest.mark.parametrize('returned', ['', 'request-id', 'other-request'])
+def test_explicit_rejection_may_omit_broker_id_but_correlates_client_id(returned):
+    """A zero-fill matched rejection can confirm that no order was accepted."""
+    executor, orders, _ = sdk_executor()
+    orders.post_order.return_value = sdk_response(
+        'submit_order', order_id='', order_request_id=returned, lots_executed=0,
+        execution_report_status=OrderExecutionReportStatus.EXECUTION_REPORT_STATUS_REJECTED)
+    intent = OrderIntent('expected-uid', 'SELL', 2, 1, {(): Decimal(2)}, True)
+    if returned == 'other-request':
+        with pytest.raises(OrderExecutionError, match='invalid client order ID'):
+            executor.submit_order('dst', intent)
+    else:
+        assert executor.submit_order('dst', intent).status == 'REJECTED'
+
+
+def test_explicit_local_request_factory_failure_is_definite_before_rpc():
+    """A local error cannot put a live order on the account."""
+    executor, orders, factory = sdk_executor()
+    factory.side_effect = RuntimeError('local construction failure')
+    intent = OrderIntent('expected-uid', 'SELL', 2, 1, {(): Decimal(2)}, True)
+    with pytest.raises(OrderNotSubmittedError):
+        executor.submit_order('dst', intent)
+    orders.post_order.assert_not_called()
 
 
 @pytest.mark.parametrize('method', METHODS)

@@ -2,7 +2,8 @@
 import dataclasses
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from datetime import datetime
 
 from t_tech.invest import Client
 from t_tech.invest.constants import INVEST_GRPC_API, INVEST_GRPC_API_SANDBOX
@@ -10,7 +11,8 @@ from t_tech.invest.sandbox.client import SandboxClient
 from t_tech.invest.services import Services
 
 from autorepeater.execution import ExecutionOutcome
-from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
+from autorepeater.grpc_deadline import UnaryDeadlineInterceptor, read_deadline
+from autorepeater.quantity_pass import QuantityTiming
 from autorepeater.repeater import AutoRepeater
 from autorepeater.tinvest_account_overview import print_all_portfolio
 from autorepeater.reporting import print_missing_destination
@@ -51,6 +53,7 @@ class RunnerParams:
     """params for init Runner class"""
     debug: bool
     fx_pair_uids: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    calendar_clock: Callable[[], datetime] | None = None
 
     def __post_init__(self) -> None:
         self.fx_pair_uids = validate_pair_uids(self.fx_pair_uids)
@@ -66,12 +69,14 @@ class RunnerParams:
 class Runner:
     """wrapper for launch autorwpeater"""
 
+    # pylint: disable-next=too-many-arguments
     def __init__(self,
                  token: str,
                  prepared_strategy: PreparedStrategy,
                  dst: str | None,
                  params: RunnerParams | None = None,
-                 *, sandbox: bool = False) -> None:
+                 *, sandbox: bool = False,
+                 remaining_time_millis: Callable[[], int | float] | None = None) -> None:
         if not isinstance(sandbox, bool):
             raise TypeError('sandbox must be bool')
         self.token = token
@@ -80,6 +85,7 @@ class Runner:
         self.strategy = create_strategy(prepared_strategy)
         self.diagnostics = prepared_strategy.diagnostics
         self.dst = dst
+        self.remaining_time_millis = remaining_time_millis
 
     def run(self) -> None:
         """Run the local trading flow when a destination is configured."""
@@ -112,6 +118,8 @@ class Runner:
                   if sources is not None else None)
         autorepeater = AutoRepeater(self.strategy, data, TInvestExecutionData(client, data),
                                     TInvestOrderExecutor(client), market=market,
-                                    diagnostics=self.diagnostics)
+                                    diagnostics=self.diagnostics, quantity_timing=QuantityTiming(
+                                        self.params.calendar_clock, self.remaining_time_millis,
+                                        read_deadline))
         autorepeater.set_debug(self.params.debug)
         return autorepeater

@@ -39,7 +39,6 @@ def get_param(params, name, env_name, default=None):
 
 def handler(event, context):
     """Run one account sync from a serverless invocation."""
-    del context
     configure_yc_logging()
 
     params = get_query_params(event)
@@ -57,10 +56,9 @@ def handler(event, context):
     if invest_token is None:
         invest_token = os.environ['t_token']
 
-    runner = Runner(
-        token=invest_token,
-        prepared_strategy=prepared,
-        dst=dst)
+    remaining = getattr(context, 'get_remaining_time_in_millis', None)
+    budget = {'remaining_time_millis': remaining} if callable(remaining) else {}
+    runner = Runner(token=invest_token, prepared_strategy=prepared, dst=dst, **budget)
     outcome = runner.run_sync()
     if outcome is None:
         raise RuntimeError('cloud sync returned no execution outcome')

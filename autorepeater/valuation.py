@@ -1,16 +1,66 @@
 """Pass-local RUB marks, retaining original broker prices and native settlement units."""
 from dataclasses import dataclass, replace
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Protocol
 
 from autorepeater.cash_facts import MoneyAmount, SecurityQuote, currency_code
 from autorepeater.fx import FxSnapshot
-from autorepeater.fx_data import FxData
+from autorepeater.fx_data import (
+    ORDER_BOOK_FUTURE_TOLERANCE, ORDER_BOOK_MAX_AGE_SECONDS, FxData, market_timestamp,
+)
 from autorepeater.strategy_data import (
     InstrumentType, PortfolioSnapshot, PriceQuote, StrategyData,
 )
+from autorepeater.strategy_plan import finite_decimal
+
+
+@dataclass(frozen=True, slots=True)
+class SellQuote:
+    """One RUB book in descending clean bid per piece plus accrued RUB per piece."""
+
+    bids: tuple[tuple[Decimal, int], ...]
+    accrued: Decimal
+    as_of: datetime
+    instrument_type: InstrumentType | None = None
+
+    def __post_init__(self) -> None:
+        market_timestamp(self.as_of)
+        finite_decimal(self.accrued, 'accrued interest')
+        if (self.instrument_type is not None
+                and not isinstance(self.instrument_type, InstrumentType)):
+            raise ValueError('invalid sell book instrument type')
+        if not self.bids:
+            raise ValueError('sell book is empty')
+        for price, lots in self.bids:
+            finite_decimal(price, 'sell bid', positive=True)
+            if isinstance(lots, bool) or not isinstance(lots, int) or lots < 1:
+                raise ValueError('bid size must be positive whole lots')
+        if any(best[0] < worse[0] for best, worse in zip(self.bids, self.bids[1:])):
+            raise ValueError('bids must be ordered by descending price')
+
+    def is_fresh(self, now: datetime) -> bool:
+        """Use the same observation window as the valued security and FX books."""
+        market_timestamp(now)
+        return (-ORDER_BOOK_FUTURE_TOLERANCE <= now - self.as_of
+                <= timedelta(seconds=ORDER_BOOK_MAX_AGE_SECONDS))
+
+
+@dataclass(frozen=True, slots=True)
+class SaleFeeEstimate:
+    """The original one-lot commission quote and the precise basis sent to the API."""
+
+    fee_base: Decimal
+    fee: Decimal
+    lot_size: int
+
+    def __post_init__(self) -> None:
+        finite_decimal(self.fee_base, 'commission basis', positive=True)
+        finite_decimal(self.fee, 'commission')
+        if (self.fee >= self.fee_base or isinstance(self.lot_size, bool)
+                or not isinstance(self.lot_size, int) or self.lot_size < 1):
+            raise ValueError('incompatible sale commission estimate')
 
 
 class SecurityData(Protocol):
@@ -21,6 +71,13 @@ class SecurityData(Protocol):
 
     def get_cash_currency(self, uid: str) -> str:
         """Return actual ISO currency from currency metadata, never current_price.currency."""
+
+    def get_sell_quote(self, uid: str) -> SellQuote:
+        """Read and normalize executable RUB bid depth and matching accrued interest."""
+
+    def estimate_sale_fee(self, account_id: str, uid: str, quote: SellQuote,
+                          lot_size: int) -> SaleFeeEstimate:
+        """Estimate the RUB commission for one API lot at the clean best bid."""
 
 
 @dataclass(frozen=True)
@@ -69,6 +126,9 @@ class Valuation:
         """Enrich, never overwrite broker fields; cash enters capital exactly once."""
         positions = []
         for entry in portfolio.positions:
+            if entry.instrument_type == InstrumentType.FUTURE:
+                positions.append(entry)
+                continue
             currency_code(entry.currency)
             if entry.instrument_type == InstrumentType.CURRENCY:
                 if entry.uid not in self._cash:
@@ -106,8 +166,10 @@ class ValuedStrategyData:
         """Preserve all original broker position fields."""
         return self._valuation.portfolio(self._data.get_portfolio(account_id))
 
-    def get_instrument(self, uid):
+    def get_instrument(self, uid, *, fresh=False):
         """Metadata settlement currency remains independent of valuation currency."""
+        if fresh:
+            return self._data.get_instrument(uid, fresh=True)
         return self._data.get_instrument(uid)
 
     def find_instruments(self, query):

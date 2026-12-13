@@ -792,13 +792,14 @@ def test_registry_import_does_not_read_files_or_sdk(guarded_import_script):
     """A fresh process imports built-in registrations without filesystem or network I/O."""
     script = guarded_import_script(('t_tech', 'grpc'), '''
 from autorepeater.strategies import ALGORITHMS, prepare_strategy
-assert set(ALGORITHMS) == {'ACCOUNT', 'INDEX', 'COMPOSITE'}
-try:
-    prepare_strategy('ACCOUNT', '00123')
-except AssertionError as error:
-    assert str(error) == 'I/O forbidden'
-else:
-    raise AssertionError('ACCOUNT preparation must read its own settings')
+assert set(ALGORITHMS) == {'ACCOUNT', 'INDEX', 'COMPOSITE', 'NEO'}
+for algorithm, source in [('ACCOUNT', '00123'), ('NEO', 'btcusdperpa')]:
+    try:
+        prepare_strategy(algorithm, source)
+    except AssertionError as error:
+        assert str(error) == 'I/O forbidden'
+    else:
+        raise AssertionError(algorithm + ' preparation must read its own settings')
 ''')
     result = subprocess.run([sys.executable, '-c', script],
                             cwd=Path(__file__).resolve().parents[1],

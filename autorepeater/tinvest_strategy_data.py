@@ -1,5 +1,6 @@
 """T-Invest read-side adapter for strategy data."""
 from collections.abc import Iterable, Iterator, Sequence
+from decimal import Decimal
 
 from t_tech.invest import (
     Etf, Instrument, InstrumentIdType, InstrumentStatus, PortfolioPosition,
@@ -23,18 +24,8 @@ from autorepeater.tinvest_requests import call_api
 from autorepeater.tinvest_diagnostics import log_request_error, log_response
 from autorepeater.tinvest_fx_data import TInvestFxData
 from autorepeater.tinvest_security_data import TInvestSecurityData
-from autorepeater.tinvest_values import decimal_value
+from autorepeater.tinvest_values import decimal_value, instrument_type as _instrument_type
 from autorepeater.valuation import ValuationSources
-
-
-def _instrument_type(value: str) -> InstrumentType:
-    """Map SDK strings to the stable categories exposed to strategies."""
-    return {
-        'share': InstrumentType.SHARE,
-        'etf': InstrumentType.ETF,
-        'bond': InstrumentType.BOND,
-        'currency': InstrumentType.CURRENCY,
-    }.get(value, InstrumentType.OTHER)
 
 
 def _transport_error(error: RequestError) -> DataAccessError:
@@ -43,18 +34,26 @@ def _transport_error(error: RequestError) -> DataAccessError:
 
 
 def _instrument_info(instrument: Share | Etf | Instrument,
-                     instrument_type: InstrumentType) -> InstrumentInfo:
+                     kind: InstrumentType) -> InstrumentInfo:
     """Share/ETF catalogs and GetInstrumentBy expose the same full metadata fields."""
+    buy = getattr(instrument, 'buy_available_flag', None)
+    sell = getattr(instrument, 'sell_available_flag', None)
     return InstrumentInfo(
         uid=instrument.uid, ticker=instrument.ticker, name=instrument.name,
-        instrument_type=instrument_type, class_code=instrument.class_code,
+        instrument_type=kind, class_code=instrument.class_code,
         lot=instrument.lot, currency=instrument.currency,
-        api_trade_available=instrument.api_trade_available_flag)
+        api_trade_available=instrument.api_trade_available_flag,
+        buy_available=buy if isinstance(buy, bool) else None,
+        sell_available=sell if isinstance(sell, bool) else None)
 
 
 def portfolio_entry(position: PortfolioPosition) -> PortfolioEntry:
     """Detach one broker position using the established strategy conversion."""
     uid = position.instrument_uid
+    kind = _instrument_type(position.instrument_type)
+    price = position.current_price
+    if kind == InstrumentType.FUTURE and getattr(price, 'units', None) is None:
+        price = None
     blocked = getattr(position, 'blocked', None)
     blocked_lots = getattr(position, 'blocked_lots', None)
     # SDK dataclass defaults can be unset sentinels in offline/source fixtures.
@@ -64,10 +63,10 @@ def portfolio_entry(position: PortfolioPosition) -> PortfolioEntry:
         blocked_lots = None
     return PortfolioEntry(
         uid=uid,
-        instrument_type=_instrument_type(position.instrument_type),
-        current_price=decimal_value(position.current_price,
-                                    f'portfolio position {uid} current_price'),
-        currency=position.current_price.currency,
+        instrument_type=kind,
+        current_price=(decimal_value(price, f'portfolio position {uid} current_price')
+                       if price is not None or kind != InstrumentType.FUTURE else Decimal(0)),
+        currency=getattr(price, 'currency', ''),
         quantity=decimal_value(position.quantity, f'portfolio position {uid} quantity'),
         diagnostic_text=str(position),
         blocked=blocked,
@@ -136,15 +135,15 @@ class TInvestStrategyData:
 
     @measure_stage('metadata.catalog_lookup')
     def _catalog_instrument(self, uid: str) -> InstrumentInfo | None:
-        instrument_type = self._match_types.get(uid)
+        kind = self._match_types.get(uid)
         methods = {InstrumentType.SHARE: self._client.instruments.shares,
                    InstrumentType.ETF: self._client.instruments.etfs}
-        if instrument_type not in methods:
+        if kind not in methods:
             return None
-        if instrument_type not in self._catalogs:
+        if kind not in self._catalogs:
             try:
                 with measure_stage('metadata.catalog.request'):
-                    response = call_api(methods[instrument_type],
+                    response = call_api(methods[kind],
                                         instrument_status=InstrumentStatus.INSTRUMENT_STATUS_ALL)
             except RequestError as error:
                 raise _transport_error(error) from error
@@ -152,18 +151,19 @@ class TInvestStrategyData:
             for item in response.instruments:
                 if item.uid in catalog:
                     raise ValueError(f'duplicate instrument catalog UID: {item.uid}')
-                catalog[item.uid] = _instrument_info(item, instrument_type)
-            self._catalogs[instrument_type] = catalog
+                catalog[item.uid] = _instrument_info(item, kind)
+            self._catalogs[kind] = catalog
             logger.info('Loaded full instrument catalog: type=%s count=%d',
-                        instrument_type, len(catalog))
-        return self._catalogs[instrument_type].get(uid)
+                        kind, len(catalog))
+        return self._catalogs[kind].get(uid)
 
     @measure_stage('metadata.instrument')
-    def get_instrument(self, uid: str) -> InstrumentInfo:
-        """Use full catalogs for search candidates and direct reads for other UIDs."""
-        if self._instrument_cache is not None and uid in self._instrument_cache:
+    def get_instrument(self, uid: str, *, fresh: bool = False) -> InstrumentInfo:
+        """Use the pass catalog unless execution needs fresh per-UID metadata."""
+        if not fresh and self._instrument_cache is not None and uid in self._instrument_cache:
             return self._instrument_cache[uid]
-        info = self._catalog_instrument(uid) if self._instrument_cache is not None else None
+        info = (self._catalog_instrument(uid)
+                if not fresh and self._instrument_cache is not None else None)
         if info is None:
             try:
                 with measure_stage('metadata.instrument.request'):

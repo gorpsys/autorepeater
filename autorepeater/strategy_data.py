@@ -18,6 +18,7 @@ class InstrumentType(StrEnum):
     ETF = 'etf'
     BOND = 'bond'
     CURRENCY = 'currency'
+    FUTURE = 'future'
     OTHER = 'other'
 
 
@@ -74,6 +75,8 @@ class InstrumentInfo:  # pylint: disable=too-many-instance-attributes
     lot: int
     currency: str
     api_trade_available: bool
+    buy_available: bool | None = None
+    sell_available: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +131,7 @@ class StrategyData(Protocol):
     def find_instruments(self, query: str) -> list[InstrumentMatch]:
         """Return ordered short metadata matching a query."""
 
-    def get_instrument(self, uid: str) -> InstrumentInfo:
+    def get_instrument(self, uid: str, *, fresh: bool = False) -> InstrumentInfo:
         """Return full metadata for one instrument UID."""
 
     def get_last_prices(self, uids: Sequence[str]) -> list[PriceQuote]:

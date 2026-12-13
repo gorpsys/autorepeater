@@ -131,7 +131,9 @@ def test_sandbox_wiring_requires_explicit_bool(wiring, value):
 
 def test_sandbox_wiring_keeps_transport_outside_params():
     """Transport remains keyword-only; route selection has a backward-compatible default."""
-    assert [field.name for field in fields(application.RunnerParams)] == ['debug', 'fx_pair_uids']
+    assert [field.name for field in fields(application.RunnerParams)] == [
+        'debug', 'fx_pair_uids', 'calendar_clock']
+    assert application.RunnerParams(False).calendar_clock is None
     assert application.RunnerParams(False).fx_pair_uids == {}
     parameter = inspect.signature(application.Runner).parameters['sandbox']
     assert parameter.kind == inspect.Parameter.KEYWORD_ONLY

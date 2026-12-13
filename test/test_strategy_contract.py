@@ -764,14 +764,16 @@ from autorepeater import reporting
 from test.test_strategy_contract import contract_case, assert_own_values, pure_plan_target
 from autorepeater.strategy_contract import validate_strategy
 from autorepeater.portfolio import validate_target
-from autorepeater.strategy_data import DataAccessError
+from autorepeater.strategy_data import DataAccessError, InstrumentInfo, InstrumentMatch, InstrumentType, StrategyData
+from autorepeater.strategy_plan import QuantityFacts, StrategyContext
+from datetime import datetime, timezone
 from decimal import Decimal
 from autorepeater import strategies
-assert set(strategies.ALGORITHMS) == {'ACCOUNT', 'INDEX', 'COMPOSITE'}
+assert set(strategies.ALGORITHMS) == {'ACCOUNT', 'INDEX', 'COMPOSITE', 'NEO'}
 from autorepeater.strategy_contract import AlgorithmDefinition, create_strategy
 from test.test_strategy_contract import IndependentStrategy
 from test.test_strategy_preparation import TreePreparation, create_tree
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 
 nodes = {'root': (('TREE', 'branch'), ('TREE', 'branch')),
          'branch': (('INDEPENDENT', 'quote:uid'),)}
@@ -826,6 +828,21 @@ for algorithm in ('ACCOUNT', 'INDEX', 'INDEPENDENT', 'COMPOSITE'):
         assert error.args == ('read failed',)
     else:
         raise AssertionError('missing read failure')
+
+with patch.dict('os.environ', clear=True):
+    neo = create_strategy(strategies.prepare_strategy('NEO', 'btcusdperpa'))
+data = create_autospec(StrategyData, instance=True, spec_set=True)
+future = InstrumentType.FUTURE
+data.find_instruments.return_value = [InstrumentMatch('future', 'BTCUSDperpA', '', future, 'SPBDMFUT')]
+data.get_instrument.return_value = InstrumentInfo('future', 'BTCUSDperpA', '', future, 'SPBDMFUT', 1, 'rub', True)
+snapshot = neo.load_snapshot(data)
+data.reset_mock()
+facts = QuantityFacts(datetime(2026, 12, 13, 13, tzinfo=timezone.utc), True)
+context = StrategyContext((), Decimal(0), Decimal(0), False, (), {}, facts)
+plan = neo.build_plan(snapshot, context)
+assert plan.explicit_quantities and plan.target.quantities == {'future': Decimal(1)}
+assert neo.event_accounts('dst') == ('dst',)
+assert data.mock_calls == []
 
 _, data = contract_case('ACCOUNT')
 position = data.get_portfolio.return_value.positions[0]

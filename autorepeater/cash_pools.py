@@ -8,6 +8,7 @@ from types import MappingProxyType
 from autorepeater.cash_facts import currency_code
 from autorepeater.execution_data import ExecutionSnapshot, TradeRules
 from autorepeater.fx import FxSnapshot
+from autorepeater.strategy_data import InstrumentType
 from autorepeater.strategy_allocation import proportional_split
 from autorepeater.strategy_plan import (
     ZERO, StrategyPlan, difference, exact_product, exact_sum, finite_decimal, leaves, nodes,
@@ -22,6 +23,7 @@ def cash_bound(snapshot: ExecutionSnapshot, rules: dict[str, TradeRules]) -> Dec
     rub = snapshot.available_cash.get('rub', ZERO)
     bounds = [rule.buy_money_amount for rule in rules.values()
               if rule.currency == 'rub' and rule.api_trade_available
+              and rule.instrument_type != InstrumentType.FUTURE
               and rule.bestprice_order_available and rule.buy_max_lots > 0]
     # Each candidate checks its own bound after all earlier simulated spending.
     return min(rub, max(bounds)) if bounds else ZERO
@@ -149,8 +151,9 @@ def cash_headroom(strategy: StrategyPlan, ownership: Mapping[Path, Mapping[str, 
 
 
 def _owned_rub_value(positions: Mapping[str, Decimal], marks: Mapping[str, Decimal]) -> Decimal:
-    """Value the leaf's exact pieces at the caller's RUB marks."""
-    return exact_sum(exact_product(quantity, marks[uid]) for uid, quantity in positions.items())
+    """Value the leaf's monetary positions using the checked valuation subset."""
+    return exact_sum(exact_product(quantity, marks[uid]) for uid, quantity in positions.items()
+                     if uid in marks)
 
 
 def initial_cash_pools(available: Mapping[str, Decimal], headroom: Mapping[Path, Decimal],

@@ -16,6 +16,7 @@ from autorepeater.fx_data import FxLotQuote, fx_ratio
 from autorepeater.order_intent import OrderIntent, take_pieces, validate_intent
 from autorepeater.purchase_plan import funding_candidates
 from autorepeater.strategy_allocation import proportional_split
+from autorepeater.strategy_data import InstrumentType
 from autorepeater.strategy_plan import (
     ZERO, StrategyPlan, allocate_floor, difference, exact_product, exact_sum,
     finite_decimal, leaves)
@@ -526,6 +527,9 @@ def build_funding_plan(strategy: StrategyPlan, snapshot: ExecutionSnapshot, owne
                        capacity_marks: Mapping[str, Decimal] | None = None) -> FundingPlan:
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     """Use the existing priority/capacity rule, retaining future-funded demand separately."""
+    if strategy.explicit_quantities:
+        raise ValueError('explicit quantity plans do not use monetary funding')
+    rules = _funding_rules(strategy, rules)
     context = _funding_context(strategy, snapshot, ownership, marks, rules, inputs)
     capacity_marks = marks if capacity_marks is None else capacity_marks
     for uid, quantity in strategy.target.quantities.items():
@@ -563,6 +567,13 @@ def build_funding_plan(strategy: StrategyPlan, snapshot: ExecutionSnapshot, owne
     purchases = tuple(_funded_purchase(context, intent, exchanges) for intent in chosen)
     return FundingPlan(context.cash, limits, context.reserves.balances, demands, purchases,
                        exchanges, projected, debits, fees, context.prices)
+
+
+def _funding_rules(strategy, rules):
+    futures = {uid for uid, rule in rules.items() if rule.instrument_type == InstrumentType.FUTURE}
+    if futures.intersection(strategy.target.quantities):
+        raise ValueError('monetary funding does not accept futures orders')
+    return {uid: rule for uid, rule in rules.items() if uid not in futures}
 
 
 def _funded_purchase(context, intent, exchanges):

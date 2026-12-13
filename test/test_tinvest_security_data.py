@@ -8,14 +8,14 @@ from unittest.mock import Mock, call, create_autospec
 import pytest
 from grpc import StatusCode
 from t_tech.invest import RequestError, schemas as sdk
-from t_tech.invest.services import InstrumentsService, MarketDataService
+from t_tech.invest.services import InstrumentsService, MarketDataService, OrdersService
 
 from autorepeater.strategy_data import DataAccessError
 from autorepeater.fx import build_fx_snapshot
 from autorepeater.strategy_data import InstrumentType, PortfolioEntry, PortfolioSnapshot
 from autorepeater.tinvest_fx_data import TInvestFxData
 from autorepeater.tinvest_security_data import TInvestSecurityData
-from autorepeater.valuation import Valuation
+from autorepeater.valuation import SaleFeeEstimate, SellQuote, Valuation
 from scripts.sandbox_lifecycle import SandboxFailure, safe_call
 from e2e.retry_policy import may_retry
 
@@ -31,8 +31,9 @@ def quotation(value):
 @pytest.fixture(name='reads')
 def fixture_reads():
     """All SDK calls are checked against the unwrapped real services."""
-    client = Mock(spec_set=['instruments', 'market_data'])
-    for name, service in [('instruments', InstrumentsService), ('market_data', MarketDataService)]:
+    client = Mock(spec_set=['instruments', 'market_data', 'orders'])
+    for name, service in [('instruments', InstrumentsService), ('market_data', MarketDataService),
+                          ('orders', OrdersService)]:
         setattr(client, name, create_autospec(
             inspect.unwrap(service), instance=True, spec_set=True))
     client.instruments.get_instrument_by.return_value = sdk.InstrumentResponse(
@@ -42,6 +43,77 @@ def fixture_reads():
         asks=[sdk.Order(price=quotation(91), quantity=3)], orderbook_ts=NOW,
         last_price=quotation(999))
     return client, TInvestSecurityData(client, clock=lambda: NOW)
+
+
+@pytest.mark.parametrize('kind', ['share', 'etf', 'bond'])
+def test_sell_quote_uses_bid_depth_and_matching_rub_accrual(reads, kind):
+    """Read all bid lots, deriving bond clean RUB without pricing an ask side."""
+    client, data = reads
+    source = client.instruments.get_instrument_by.return_value.instrument
+    source.currency, source.instrument_type = 'RUB', kind
+    client.instruments.bond_by.return_value = sdk.BondResponse(instrument=sdk.Bond(
+        uid='uid', currency='rub', nominal=sdk.MoneyValue(currency='rub', units=1000, nano=0),
+        aci_value=sdk.MoneyValue(currency='rub', units=5, nano=1)))
+    book = client.market_data.get_order_book.return_value
+    book.asks = []
+    book.bids += [sdk.Order(price=quotation(87), quantity=3)]
+    multiple = 10 if kind == 'bond' else 1
+    accrued = D('5.000000001') if kind == 'bond' else D(0)
+    quote = data.get_sell_quote('uid')
+    assert quote == SellQuote(((D(89 * multiple), 2), (D(87 * multiple), 3)), accrued, NOW,
+                              instrument_type=InstrumentType(kind))
+    assert quote.is_fresh(NOW - timedelta(seconds=1))
+    assert quote.is_fresh(NOW + timedelta(seconds=180))
+    assert not quote.is_fresh(NOW + timedelta(seconds=181))
+    client.market_data.get_order_book.assert_called_once_with(instrument_id='uid', depth=50)
+
+
+def test_sell_quote_preserves_only_normalized_instrument_types():
+    """The optional dimensional evidence uses the same enum as trade rules."""
+    with pytest.raises(ValueError, match='instrument type'):
+        SellQuote(((D(89), 2),), D(0), NOW, instrument_type='share')
+
+
+@pytest.mark.parametrize('case', ['nonrub', 'stale', 'empty', 'bad_size', 'out_of_order'])
+def test_sell_quote_rejects_unconfirmed_depth(reads, case):
+    """A missing RUB valuation or unusable book can defer just this security."""
+    client, data = reads
+    source = client.instruments.get_instrument_by.return_value.instrument
+    source.currency = 'CNY' if case == 'nonrub' else 'RUB'
+    book = client.market_data.get_order_book.return_value
+    if case == 'stale':
+        book.orderbook_ts = NOW - timedelta(seconds=181)
+    if case == 'empty':
+        book.bids = []
+    if case == 'bad_size':
+        book.bids[0].quantity = True
+    if case == 'out_of_order':
+        book.bids.append(sdk.Order(price=quotation(100), quantity=1))
+    with pytest.raises(ValueError):
+        data.get_sell_quote('uid')
+
+
+@pytest.mark.parametrize('case', ['fee', 'zero_fee', 'wrong_lots', 'currency', 'negative',
+                                  'exceeds_basis'])
+def test_sale_estimate_uses_rub_fee_with_rounded_clean_price(reads, case):
+    """The one-lot SDK estimate uses a clean bid floored to nine decimal places."""
+    client, data = reads
+    quote = SellQuote(((D('4.1234567899'), 1),), D('1.01'), NOW)
+    fee_units = {'fee': 1, 'negative': -1, 'exceeds_basis': 16}.get(case, 0)
+    client.orders.get_order_price.return_value = sdk.GetOrderPriceResponse(
+        lots_requested=2 if case == 'wrong_lots' else 1,
+        executed_commission_rub=sdk.MoneyValue(
+            units=fee_units, nano=0, currency='usd' if case == 'currency' else 'rub'))
+    if case in ('fee', 'zero_fee'):
+        assert data.estimate_sale_fee('account', 'uid', quote, 3) == SaleFeeEstimate(
+            D('15.400370367'), D(fee_units), 3)
+    else:
+        with pytest.raises(ValueError):
+            data.estimate_sale_fee('account', 'uid', quote, 3)
+    request = client.orders.get_order_price.call_args.kwargs['request']
+    assert request.price == sdk.Quotation(units=4, nano=123456789)
+    assert request.account_id == 'account' and request.instrument_id == 'uid'
+    assert request.quantity == 1 and request.direction == sdk.OrderDirection.ORDER_DIRECTION_SELL
 
 
 @pytest.mark.parametrize('age', [0, 60, 60.164933, 90, 90.000001, 120, 128.014157, 160, 180])

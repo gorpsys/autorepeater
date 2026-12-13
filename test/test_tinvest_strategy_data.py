@@ -121,7 +121,7 @@ def test_get_portfolio_converts_ordered_positions_without_extra_calls(client, da
         ),
         PortfolioEntry(
             uid='future-uid',
-            instrument_type=InstrumentType.OTHER,
+            instrument_type=InstrumentType.FUTURE,
             currency='RUB',
             current_price=Decimal('1'),
             quantity=Decimal('1'),

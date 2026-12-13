@@ -16,11 +16,13 @@ from autorepeater.order_plan import (
     OrderPlan, build_prepared_order_plan_steps, prepare_order_preview,
 )
 from autorepeater.pass_planning import finalize_strategy_plan, prepare_strategy_context
+from autorepeater.quantity_pass import QuantityPass, QuantityTiming
 from autorepeater.strategy_contract import (
     Strategy, StrategyDiagnostics, iter_strategy_plan, iter_strategy_snapshot,
     validate_event_accounts, validate_strategy,
 )
 from autorepeater.strategy_data import DataAccessError, StrategyData
+from autorepeater.strategy_plan import AllocationProfile
 from autorepeater.valuation import Valuation
 from autorepeater import reporting
 
@@ -32,19 +34,21 @@ class AccountNotReadyError(Exception):
     """Confirmed account blockers stopped this pass, independently of transport errors."""
 
 
-class AutoRepeater:
+class AutoRepeater:  # pylint: disable=too-many-instance-attributes
     """Check strategy policy from neutral reads, then execute its bounded plan."""
 
     # pylint: disable-next=too-many-arguments
     def __init__(self, strategy: Strategy, data: StrategyData, execution_data: ExecutionData,
                  executor: OrderExecutor, *, market: ExecutionMarket | None = None,
-                 diagnostics: StrategyDiagnostics | None = None) -> None:
+                 diagnostics: StrategyDiagnostics | None = None,
+                 quantity_timing: QuantityTiming | None = None) -> None:
         self.strategy = validate_strategy(strategy)
         self.data = data
         self.execution_data = execution_data
         self.executor = executor
         self.market = market
         self.diagnostics = diagnostics
+        self.quantity_timing = quantity_timing if quantity_timing is not None else QuantityTiming()
         self.debug = False
 
     def set_debug(self, debug: bool) -> None:
@@ -94,6 +98,9 @@ class AutoRepeater:
     def sync_accounts(self, dst_account_id: str, *,
                       valuation: Valuation | None = None) -> ExecutionOutcome:
         """Validate every main target before reading rules or sending any order."""
+        initial = getattr(self.strategy, 'initial_profile', None)
+        if isinstance(initial, AllocationProfile) and initial.explicit_quantities:
+            return QuantityPass(self, dst_account_id).run(initial)
         with _record_confirmed_receipts():
             orders, valuation = self._prepare_orders(dst_account_id, valuation)
             reporting.print_rebalance_plan(orders, self.debug)
