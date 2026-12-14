@@ -6,7 +6,6 @@ from t_tech.invest import (
     Etf, Instrument, InstrumentIdType, InstrumentStatus, PortfolioPosition,
     PositionsStreamResponse, RequestError, Share,
 )
-from t_tech.invest.schemas import InstrumentType as SdkInstrumentType
 from t_tech.invest.services import Services
 
 from autorepeater.logging_config import logger
@@ -26,7 +25,7 @@ from autorepeater.tinvest_diagnostics import log_request_error, log_response
 from autorepeater.tinvest_fx_data import TInvestFxData
 from autorepeater.tinvest_security_data import TInvestSecurityData
 from autorepeater.tinvest_values import (
-    KNOWN_OTHER_INSTRUMENT_TYPES, decimal_value, instrument_type as _instrument_type,
+    decimal_value, instrument_kind_fields, instrument_type as _instrument_type,
 )
 from autorepeater.valuation import ValuationSources
 
@@ -81,24 +80,12 @@ def portfolio_entry(position: PortfolioPosition) -> PortfolioEntry:
     )
 
 
-def _reported_kind(instrument, raw_kind: InstrumentType) -> tuple[InstrumentType | None, bool]:
-    sdk_kind = getattr(instrument, 'instrument_kind', None)
-    known_other = (isinstance(instrument.instrument_type, str)
-                   and instrument.instrument_type in KNOWN_OTHER_INSTRUMENT_TYPES)
-    if (not isinstance(sdk_kind, SdkInstrumentType)
-            or sdk_kind == SdkInstrumentType.INSTRUMENT_TYPE_UNSPECIFIED):
-        return (InstrumentType.OTHER if known_other else None), False
-    reported = _instrument_type(sdk_kind.name.removeprefix('INSTRUMENT_TYPE_').lower())
-    raw_known = known_other or raw_kind is not InstrumentType.OTHER
-    return reported, raw_known and reported is not raw_kind
-
-
 def instrument_matches(instruments) -> list[InstrumentMatch]:
     """Detach ordered search results without changing trading acceptance."""
     matches = []
     for instrument in instruments:
-        raw_kind = _instrument_type(instrument.instrument_type)
-        reported, conflict = _reported_kind(instrument, raw_kind)
+        raw_kind, reported, conflict = instrument_kind_fields(
+            instrument.instrument_type, getattr(instrument, 'instrument_kind', None))
         matches.append(InstrumentMatch(
             uid=instrument.uid, ticker=instrument.ticker, name=instrument.name,
             instrument_type=raw_kind, class_code=instrument.class_code,
@@ -197,9 +184,9 @@ class TInvestStrategyData:
             if instrument is None:
                 warn_metadata_failure(uid, None, 'metadata_missing')
                 raise ValueError(f'instrument {uid}: instrument is missing')
-            raw_kind = _instrument_type(instrument.instrument_type)
-            reported, conflict = _reported_kind(instrument, raw_kind)
-            if conflict and InstrumentType.FUTURE in (raw_kind, reported):
+            raw_kind, reported, conflict = instrument_kind_fields(
+                instrument.instrument_type, getattr(instrument, 'instrument_kind', None))
+            if conflict and (fresh or InstrumentType.FUTURE in (raw_kind, reported)):
                 raise ValueError(f'instrument {uid}: conflicting instrument types')
             info = _instrument_info(instrument, raw_kind)
             if self._instrument_cache is not None:

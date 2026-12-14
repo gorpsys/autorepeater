@@ -68,6 +68,17 @@ def test_sell_quote_uses_bid_depth_and_matching_rub_accrual(reads, kind):
     client.market_data.get_order_book.assert_called_once_with(instrument_id='uid', depth=50)
 
 
+def test_sell_quote_rejects_conflicting_instrument_types(reads):
+    """A bond cannot use its raw share label to pass RUB-per-piece validation."""
+    client, data = reads
+    source = client.instruments.get_instrument_by.return_value.instrument
+    source.currency = 'rub'
+    source.instrument_kind = sdk.InstrumentType.INSTRUMENT_TYPE_BOND
+    with pytest.raises(ValueError, match='conflicting instrument types'):
+        data.get_sell_quote('uid')
+    client.market_data.get_order_book.assert_not_called()
+
+
 def test_sell_quote_preserves_only_normalized_instrument_types():
     """The optional dimensional evidence uses the same enum as trade rules."""
     with pytest.raises(ValueError, match='instrument type'):

@@ -21,7 +21,7 @@ from autorepeater.strategy_data import DataAccessError
 from autorepeater.strategy_plan import ZERO, exact_product, exact_sum
 from autorepeater.tinvest_diagnostics import call_once
 from autorepeater.tinvest_requests import call_api
-from autorepeater.tinvest_values import instrument_type
+from autorepeater.tinvest_values import instrument_kind_fields
 from autorepeater.valuation import SaleFeeEstimate, SellQuote
 
 
@@ -120,6 +120,10 @@ class TInvestSecurityData:
     def get_sell_quote(self, uid: str) -> SellQuote:
         """Normalize a fresh bid-only book and preserve bond ACI separately."""
         item = self._instrument(self._client.instruments.get_instrument_by, uid)
+        kind, _, conflict = instrument_kind_fields(
+            item.instrument_type, getattr(item, 'instrument_kind', None))
+        if conflict:
+            raise ValueError('sell quote has conflicting instrument types')
         currency, nominal, interest = self._quote_units(item)
         if currency != 'rub' or (nominal is not None and nominal.amount <= ZERO):
             raise ValueError('sale quote lacks direct RUB settlement')
@@ -135,7 +139,7 @@ class TInvestSecurityData:
                                     multiplier), getattr(level, 'quantity', None))
                      for level in levels)
         return SellQuote(bids, ZERO if interest is None else interest.amount, book.orderbook_ts,
-                         instrument_type=instrument_type(item.instrument_type))
+                         instrument_type=kind)
 
     def estimate_sale_fee(self, account_id: str, uid: str, quote: SellQuote,
                           lot_size: int) -> SaleFeeEstimate:

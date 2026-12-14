@@ -85,7 +85,7 @@ def _amounts(response, identity, lots, *, explicit):
     """Optional monetary facts cannot repair identity or fabricate exact cash."""
     total = _nonnegative_amount(getattr(response, 'total_order_amount', None))
     fee = _nonnegative_amount(getattr(response, 'executed_commission', None))
-    if fee is None or (not explicit and total is None):
+    if (total is None and fee is None) or (not explicit and (total is None or fee is None)):
         return None
     return OrderAmounts(*identity, lots, total, fee)
 

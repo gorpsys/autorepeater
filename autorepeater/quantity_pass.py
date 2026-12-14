@@ -100,7 +100,9 @@ def _coverage_eligibility(kind: InstrumentType | None, held: Decimal,
         return False
     if kind in (None, InstrumentType.OTHER) or rule.instrument_type != kind:
         return None
-    if not (rule.api_trade_available and rule.bestprice_order_available and rule.sell_available):
+    if (rule.lot <= 0 or rule.sell_max_lots <= 0
+            or not (rule.api_trade_available and rule.bestprice_order_available
+                    and rule.sell_available)):
         return None
     return True
 
@@ -291,7 +293,7 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
             return rule, 'position_unavailable'
         if side == 'BUY':
             allowed = rule.buy_available is True
-        elif rule.sell_available is True:
+        elif rule.sell_available is True and rule.sell_max_lots > 0:
             self._load_availability()
             allowed = (available_sell_lots(self.destination, uid, rule) > 0
                        and self.window.allows(self.timing.calendar()))

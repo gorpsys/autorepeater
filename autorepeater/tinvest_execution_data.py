@@ -183,10 +183,15 @@ def _quantity_entry(raw, uid, kind):
         getattr(raw, 'blocked', None), blocked_lots)
 
 
-def _quantity_identity(raw, raw_kind, cash):
+def _quantity_identity(raw, raw_kind, *, cash, configured):
     """Check duplicate trading marks without requiring a money valuation."""
-    kind = instrument_type(_text(raw_kind, 'portfolio instrument type'))
-    if kind == InstrumentType.OTHER and raw_kind not in KNOWN_OTHER_INSTRUMENT_TYPES:
+    if configured:
+        raw_kind = raw_kind if isinstance(raw_kind, str) else ''
+    else:
+        raw_kind = _text(raw_kind, 'portfolio instrument type')
+    kind = instrument_type(raw_kind)
+    if (kind == InstrumentType.OTHER and not configured
+            and raw_kind not in KNOWN_OTHER_INSTRUMENT_TYPES):
         raise ValueError('portfolio instrument type is unconfirmed')
     if cash or kind == InstrumentType.FUTURE:
         return kind, None, None, None
@@ -213,7 +218,7 @@ def _quantity_portfolio(response, account_id, position_uid):
         cash = raw_kind == 'currency' and (position_uid is None or uid != position_uid)
         try:
             uid = _text(uid, 'portfolio UID')
-            identity = _quantity_identity(raw, raw_kind, cash)
+            identity = _quantity_identity(raw, raw_kind, cash=cash, configured=uid == position_uid)
             if identities.setdefault(uid, identity) != identity:
                 complete = False
             entry = _quantity_entry(raw, uid, identity[0])

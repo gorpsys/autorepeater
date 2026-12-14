@@ -327,6 +327,20 @@ def test_explicit_commission_is_independent_of_the_reported_total(status, execut
         if status == FILL and total is not None and total.units > 0 else None)
 
 
+def test_explicit_total_survives_unavailable_commission():
+    """Preserve a confirmed order's nominal without inventing its fee or cash."""
+    executor, orders, _, intent = explicit_submission()
+    orders.post_order.return_value = sdk_response(
+        'submit_order', total_order_amount=MoneyValue('rub', 397, 9658700),
+        executed_commission=None, order_request_id=EXPLICIT_ID)
+    receipt = executor.submit_order('dst', intent)
+    assert receipt.amounts is not None
+    assert receipt.amounts.total == MoneyAmount('rub', Decimal('397.009658700'))
+    assert confirmed_order_commission(receipt) is None
+    assert order_cash_bound(receipt, receipt.amounts) is None
+    assert not receipt.cash
+
+
 @pytest.mark.parametrize('status,message,reason', [
     (REJECTED, '30034: not enough balance', 'insufficient_collateral'),
     (REJECTED, 'not enough assets for a margin trade', 'insufficient_collateral'),

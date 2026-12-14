@@ -78,6 +78,18 @@ def test_quantity_snapshot_differentiates_unknown_and_known_other_types(reads, k
     assert snapshot.ownership_confirmed is complete
 
 
+@pytest.mark.parametrize('kind', ['not-returned', None])
+def test_quantity_snapshot_keeps_configured_holding_without_portfolio_type(reads, kind):
+    """Its independently confirmed UID provides ownership even when the row lacks a type."""
+    client, _, adapter = reads
+    client.operations.get_portfolio.return_value = sdk.PortfolioResponse(positions=[
+        quantity_row('rub', 'currency', units=-5), quantity_row('future', kind, units=-1)])
+    snapshot = adapter.get_destination('account', explicit_quantities=True, position_uid='future')
+    assert snapshot.ownership_confirmed
+    assert snapshot.quantities == {'future': D(-1)}
+    assert snapshot.portfolio.positions[-1].instrument_type is InstrumentType.OTHER
+
+
 @pytest.mark.parametrize('guard', ['none', 'future_balance', 'portfolio_blocked',
                                    'exchange_blocked', 'duplicate', 'loading', 'failed',
                                    'future_missing', 'bad_cash', 'security_balance',

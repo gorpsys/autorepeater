@@ -218,6 +218,18 @@ def test_full_future_metadata_rejects_conflicting_kind(client, data, fresh):
         data.get_instrument('uid', fresh=fresh)
 
 
+def test_explicit_rules_reject_conflicting_ordinary_instrument_types(client, data):
+    """Conflicting share and bond metadata cannot authorize a RUB covering sale."""
+    client.instruments.get_instrument_by.return_value = InstrumentResponse(
+        instrument=Instrument(uid='uid', ticker='TEST', name='Test', instrument_type='share',
+                              instrument_kind=SdkInstrumentType.INSTRUMENT_TYPE_BOND,
+                              class_code='TQBR', lot=2, currency='RUB',
+                              api_trade_available_flag=True))
+    with pytest.raises(ValueError, match='conflicting instrument types'):
+        data.get_instrument('uid', fresh=True)
+    assert data.get_instrument('uid').instrument_type is InstrumentType.SHARE
+
+
 def test_get_instrument_uses_uid_query_and_full_metadata(client, data):
     """The full lookup includes lot and currency without another search."""
     client.instruments.get_instrument_by.return_value = InstrumentResponse(

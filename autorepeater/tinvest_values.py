@@ -1,6 +1,8 @@
 """Shared units/nano conversion for the established SDK adapter paths."""
 from decimal import Decimal, InvalidOperation
 
+from t_tech.invest.schemas import InstrumentType as SdkInstrumentType
+
 from autorepeater.strategy_data import InstrumentType
 
 
@@ -23,6 +25,18 @@ def instrument_type(value: str) -> InstrumentType:
         'future': InstrumentType.FUTURE,
         'futures': InstrumentType.FUTURE,
     }.get(value, InstrumentType.OTHER)
+
+
+def instrument_kind_fields(value: str, sdk_kind: object
+                           ) -> tuple[InstrumentType, InstrumentType | None, bool]:
+    """Normalize the legacy string and the reported enum, retaining known conflicts."""
+    raw = instrument_type(value)
+    known_other = value in KNOWN_OTHER_INSTRUMENT_TYPES
+    if (not isinstance(sdk_kind, SdkInstrumentType)
+            or sdk_kind == SdkInstrumentType.INSTRUMENT_TYPE_UNSPECIFIED):
+        return raw, InstrumentType.OTHER if known_other else None, False
+    reported = instrument_type(sdk_kind.name.removeprefix('INSTRUMENT_TYPE_').lower())
+    return raw, reported, (known_other or raw is not InstrumentType.OTHER) and reported is not raw
 
 
 def exact_quantity(value: object, field: str) -> Decimal:

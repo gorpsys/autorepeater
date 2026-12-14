@@ -743,6 +743,28 @@ def test_exhausted_coverage_needs_no_availability_read(ports):
     executor.submit_order.assert_not_called()
 
 
+@pytest.mark.parametrize('positional, changes, expected', [
+    (False, {'sell_max_lots': 0}, 'coverage_unavailable'),
+    (False, {'lot': 0}, 'coverage_unavailable'),
+    (True, {'sell_max_lots': 0}, 'position_unavailable'),
+])
+def test_unavailable_sell_needs_no_availability_read(ports, positional, changes, expected):
+    """A known trading-rule blocker stops a SELL before reading free inventory."""
+    _, execution, executor, _, _ = ports
+    uid = 'future' if positional else 'share'
+    rule = execution.get_trade_rules('dst', [uid], side='SELL')[uid]
+    execution.get_trade_rules.side_effect = None
+    execution.get_trade_rules.return_value = {uid: replace(rule, **changes)}
+    execution.get_destination.return_value = (
+        snapshot(1, 0, 0) if positional else snapshot(0, 5, -17))
+    execution.with_availability.side_effect = TimeoutError()
+    exit_time = datetime(2026, 12, 13, 20, 55, tzinfo=UTC)
+    outcome = launch(hour=5, calendar=(lambda: exit_time) if positional else None)
+    assert outcome.reason == expected
+    execution.with_availability.assert_not_called()
+    executor.submit_order.assert_not_called()
+
+
 def test_futures_sell_partial_terminal_fill_retains_position_reason(ports):
     """The exit sells available own lots, reports the fill and leaves no second SELL."""
     _, execution, executor, _, _ = ports
