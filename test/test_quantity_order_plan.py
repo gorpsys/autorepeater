@@ -85,12 +85,18 @@ def test_explicit_sale_caps_full_owned_lots_and_leaves_other_holdings_intact(cur
     assert not plan.buys
 
 
-def test_ordinary_profile_keeps_future_holding_without_reassigning_or_valuing_it():
+@pytest.mark.parametrize('futures', [
+    (position('F', 7),),
+    (replace(position('F', 3), current_price=D(13)),
+     replace(position('F', 4), currency='')),
+])
+def test_ordinary_profile_keeps_future_holding_without_reassigning_or_valuing_it(futures):
     """The ordinary plan may buy shares without accidentally selling a futures lot."""
     snapshot = replace(destination({'F': D(7)}),
-                       portfolio=PortfolioSnapshot((position('F', 7),)))
+                       portfolio=PortfolioSnapshot(futures))
     profile = AllocationProfile({'X': D(1)}, {'X': D(1)}, D(0))
     context, unassigned = prepare_strategy_context(profile, snapshot)
+    assert context.marks['F'] == D(0)
     strategy = replace(leaf(target={'X': D(2)}, sell=True), positions=context.positions)
     plan, ownership, uids = finalize_strategy_plan(
         strategy, context, unassigned, snapshot, profile=profile)

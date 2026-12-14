@@ -32,8 +32,10 @@ def _destination_positions(destination: ExecutionSnapshot) -> tuple[PortfolioEnt
             continue
         if entry.uid in positions:
             previous = positions[entry.uid]
-            if (entry.current_price, entry.currency, entry.instrument_type) != (
-                    previous.current_price, previous.currency, previous.instrument_type):
+            if (entry.instrument_type != previous.instrument_type
+                    or (entry.instrument_type != InstrumentType.FUTURE
+                        and (entry.current_price, entry.currency)
+                        != (previous.current_price, previous.currency))):
                 raise ValueError(f'incompatible destination duplicate UID {entry.uid}')
             entry = replace(entry, quantity=exact_sum((previous.quantity, entry.quantity)))
         positions[entry.uid] = entry
