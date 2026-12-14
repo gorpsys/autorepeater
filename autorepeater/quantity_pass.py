@@ -526,7 +526,8 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         if result.reason != 'submission_not_started':
             self.destination = None
         if result.reason in ('order_rejected', 'submission_not_started'):
-            logger.error('Definite order rejection: %s', result.reason)
+            logger.error('Definite order rejection: %s broker_reason=%s',
+                         result.reason, result.rejection_reason)
             self.last_error = result.reason
             self.last_rejection_reason = result.rejection_reason
             reason = 'not_required'

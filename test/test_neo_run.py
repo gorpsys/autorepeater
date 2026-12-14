@@ -864,7 +864,8 @@ def test_submission_reserve_overrides_preceding_definite_rejection(ports, monkey
         nonlocal clock
         assert intent.uid == 'future'
         clock = 2
-        return ExecutionReceipt('future', 'BUY', 'buy', 'REJECTED', 1, 0, {})
+        return ExecutionReceipt('future', 'BUY', 'buy', 'REJECTED', 1, 0, {},
+                                rejection_reason='insufficient_collateral')
 
     monkeypatch.setattr('autorepeater.quantity_pass.monotonic', lambda: clock)
     executor.submit_order.side_effect = reject
@@ -872,6 +873,7 @@ def test_submission_reserve_overrides_preceding_definite_rejection(ports, monkey
     assert (outcome.state, outcome.stage, outcome.reason) == (
         ExecutionState.DEFERRED, 'submission', 'deadline')
     assert 'order_rejected' in caplog.text
+    assert 'insufficient_collateral' in caplog.text
     executor.submit_order.assert_called_once()
 
 
