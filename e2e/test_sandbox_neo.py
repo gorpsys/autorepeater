@@ -1,14 +1,16 @@
 """Observe a real intraday NEO position and reconcile its posted RUB ledger."""
 import os
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 import pytest
 from t_tech.invest import GetOperationsByCursorRequest, OperationState, OperationType
 
 from autorepeater.cash_facts import currency_code
-from autorepeater.execution import ExecutionOutcome, ExecutionState, SETTLEMENT_TIMEOUT
+from autorepeater.execution import (
+    ExecutionOutcome, ExecutionReceipt, ExecutionState, SETTLEMENT_TIMEOUT,
+)
 from autorepeater.read_budget import read_deadline
 from autorepeater.runner import Runner, RunnerParams
 from autorepeater.strategies import prepare_strategy
@@ -30,9 +32,9 @@ RUB_CASH_OPERATIONS = frozenset((
     OperationType.OPERATION_TYPE_ACCRUING_VARMARGIN,
     OperationType.OPERATION_TYPE_WRITING_OFF_VARMARGIN,
 ))
-NON_CASH_TRADE_OPERATIONS = frozenset((
-    OperationType.OPERATION_TYPE_BUY, OperationType.OPERATION_TYPE_SELL,
-))
+TRADE_OPERATIONS = {'BUY': OperationType.OPERATION_TYPE_BUY,
+                    'SELL': OperationType.OPERATION_TYPE_SELL}
+HISTORY_RUB_PRECISION = Decimal('0.000001')
 
 
 def _rub_snapshot(session: SandboxSession, account_id: str, uid: str,
@@ -84,7 +86,7 @@ def _executed_operations(session, account_id, opened, through):
 def _operation_payment(operation):
     """A trade without a posted payment is informational, not a new cash entry."""
     payment = operation.payment
-    if payment is None and operation.type in NON_CASH_TRADE_OPERATIONS:
+    if payment is None and operation.type in TRADE_OPERATIONS.values():
         return '', ZERO
     try:
         amount = exact_quantity(payment, 'operation payment')
@@ -94,28 +96,69 @@ def _operation_payment(operation):
     return currency, amount
 
 
-def _posted_rub(session, account_id, opened, through) -> tuple[Decimal, Decimal]:
-    """Count actual RUB postings once and reject cash classified as trade nominal."""
+def _futures_nominals(lot: int, fills: tuple[ExecutionReceipt, ...]):
+    """Allow one history nominal per side in the isolated one-entry, one-exit account."""
+    nominals = {}
+    for fill in fills:
+        total = fill.amounts.total if fill.amounts is not None else None
+        if total is None or total.currency != 'rub' or total.amount <= ZERO:
+            continue
+        amount = total.amount.copy_negate() if fill.side == 'BUY' else total.amount
+        rounded = amount.quantize(HISTORY_RUB_PRECISION, rounding=ROUND_HALF_UP)
+        nominals[(TRADE_OPERATIONS[fill.side], fill.uid)] = (
+            lot * fill.lots_executed, (amount, rounded))
+    return nominals
+
+
+def _operation_payments(operations, account_id):
+    """Deduplicate executed history while preserving the facts used to match a fill."""
     by_id = {}
-    for operation in _executed_operations(session, account_id, opened, through):
+    for operation in operations:
         op_account = operation.broker_account_id
         check(not isinstance(op_account, str) or op_account in ('', account_id),
               'NEO operations include a different account')
         op_id = operation.id
         check(isinstance(op_id, str) and bool(op_id), 'NEO operation ID is missing')
         currency, payment = _operation_payment(operation)
-        observed = (operation.type, currency, payment)
+        observed = (operation.type, operation.instrument_uid, operation.quantity,
+                    operation.quantity_rest, currency, payment)
         check(op_id not in by_id or by_id[op_id] == observed,
               'NEO duplicate operation has conflicting cash facts')
         by_id[op_id] = observed
-    rub = [(kind, amount) for kind, currency, amount in by_id.values() if currency == 'rub']
-    check(all(kind in RUB_CASH_OPERATIONS for kind, _ in rub),
-          'NEO has a nonzero RUB posting other than deposit, broker fee, or variation margin')
+    return by_id.values()
+
+
+def _rub_postings(payments, nominals):
+    """Recognize trade records from confirmed futures fills and keep cash postings."""
+    rub = []
+    matched = set()
+    for kind, uid, quantity, remaining, currency, amount in payments:
+        if currency != 'rub':
+            continue
+        if kind in RUB_CASH_OPERATIONS:
+            rub.append((kind, amount))
+            continue
+        key = kind, uid
+        expected = nominals.get(key)
+        counts_valid = all(isinstance(value, int) and not isinstance(value, bool)
+                           for value in (quantity, remaining))
+        check(expected is not None and counts_valid
+              and quantity == expected[0] and remaining == 0 and amount in expected[1],
+              'NEO has a nonzero RUB posting other than deposit, broker fee, or variation margin')
+        check(key not in matched, 'NEO has ambiguous futures nominal for a confirmed fill')
+        matched.add(key)
+    return rub
+
+
+def _posted_rub(session, account_id, opened, through, nominals) -> tuple[Decimal, Decimal]:
+    """Count each confirmed RUB posting once within the fixed run window."""
+    operations = _executed_operations(session, account_id, opened, through)
+    rub = _rub_postings(_operation_payments(operations, account_id), nominals)
     return (exact_sum(amount for kind, amount in rub if kind == INPUT),
             exact_sum(amount for _, amount in rub))
 
 
-def _wait_rub(session, account_id, uid, expected, *, opened=None):
+def _wait_rub(session, account_id, uid, expected, *, history=None):
     """Retry matching position and money observations within the existing settlement budget."""
     deadline = session.monotonic() + SETTLEMENT_TIMEOUT
     last_rub = None
@@ -123,11 +166,12 @@ def _wait_rub(session, account_id, uid, expected, *, opened=None):
         with read_deadline(remaining):
             last_rub = _rub_snapshot(session, account_id, uid, expected)
             if last_rub is not None:
-                if opened is None:
+                if history is None:
                     deposits, posted = PAY_IN, PAY_IN
                 else:
+                    opened, nominals = history
                     deposits, posted = _posted_rub(
-                        session, account_id, opened, datetime.now(timezone.utc))
+                        session, account_id, opened, datetime.now(timezone.utc), nominals)
                 session.records.append({'event': 'neo_sandbox_rub', 'portfolio': str(last_rub),
                                         'posted': str(posted), 'deposits': str(deposits),
                                         'quantity': str(expected)})
@@ -138,7 +182,7 @@ def _wait_rub(session, account_id, uid, expected, *, opened=None):
             session.sleep(min(2, remaining))
     if last_rub is None:
         raise SandboxFailure('NEO portfolio did not confirm the expected position and RUB row')
-    failure = ('NEO sandbox setup did not confirm the expected RUB deposit' if opened is None
+    failure = ('NEO sandbox setup did not confirm the expected RUB deposit' if history is None
                else 'NEO RUB balance did not reconcile to executed postings')
     raise SandboxFailure(failure)
 
@@ -153,6 +197,7 @@ def _filled(runner, uid, side):
     check(receipt.uid == uid and receipt.side == side and receipt.status == 'FILL'
           and bool(receipt.order_id) and receipt.lots_requested == receipt.lots_executed == 1,
           'NEO terminal order receipt has incompatible UID, side, status, or lots')
+    return receipt
 
 
 def test_neo_intraday_buy_sell_and_rub_postings(
@@ -174,13 +219,15 @@ def test_neo_intraday_buy_sell_and_rub_postings(
         hour=10, minute=1, second=0, microsecond=0)
     runner = Runner(token=os.environ['SANDBOX_TOKEN'], prepared_strategy=prepared, dst=account_id,
                     params=RunnerParams(debug=False, calendar_clock=lambda: now), sandbox=True)
-    _filled(runner, instrument.uid, 'BUY')
-    _wait_rub(session, account_id, instrument.uid, Decimal(instrument.lot), opened=opened)
+    buy = _filled(runner, instrument.uid, 'BUY')
+    _wait_rub(session, account_id, instrument.uid, Decimal(instrument.lot),
+              history=(opened, _futures_nominals(instrument.lot, (buy,))))
     check(not safe_call(session.execution.get_active_orders, account_id=account_id),
           'NEO sandbox BUY left an active order')
 
     now = now.replace(hour=23, minute=55)
-    _filled(runner, instrument.uid, 'SELL')
-    _wait_rub(session, account_id, instrument.uid, ZERO, opened=opened)
+    sell = _filled(runner, instrument.uid, 'SELL')
+    _wait_rub(session, account_id, instrument.uid, ZERO,
+              history=(opened, _futures_nominals(instrument.lot, (buy, sell))))
     check(not safe_call(session.execution.get_active_orders, account_id=account_id),
           'NEO sandbox SELL left an active order')
