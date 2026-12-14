@@ -161,6 +161,18 @@ def test_legacy_executor_rejects_explicit_plan_before_submission():
     assert not executor.mock_calls
 
 
+def test_explicit_execution_rejects_unguarded_submission():
+    """An OrderPlan without its caller's final barrier cannot authorize an order."""
+    market = ExecutionMarket(create_autospec(FxData, instance=True, spec_set=True),
+                             create_autospec(SecurityData, instance=True, spec_set=True))
+    executor = create_autospec(OrderExecutor, instance=True, spec_set=True)
+    data = create_autospec(ExecutionData, instance=True, spec_set=True)
+    plan = explicit_order({'F': D(4)}, destination(), {'F': future_rule()})
+    with pytest.raises(ValueError, match='submission guard'):
+        market.execute('dst', plan, data, executor)
+    executor.submit_order.assert_not_called()
+
+
 @pytest.mark.parametrize('status,executed,state,reason', [
     ('NEW', 0, ExecutionState.DEFERRED, 'active_order'),
     ('PARTIALLYFILL', 1, ExecutionState.PARTIAL, 'active_order'),
@@ -183,7 +195,7 @@ def test_execute_explicit_quantity_classifies_receipt_without_other_effects(
     result = ExecutionReceipt('F', 'BUY', '' if status == 'REJECTED' else 'order',
                               status, 2, executed, {})
     executor.submit_order.return_value = result
-    outcome = market.execute('dst', plan, data, executor, value=None)
+    outcome = market.execute('dst', plan, data, executor, before_submit=lambda: None)
     assert (outcome.state, outcome.reason) == (state, reason)
     assert outcome.receipts == ((result,) if state in (ExecutionState.PARTIAL,
                                                        ExecutionState.FINISHED) else ())
@@ -217,7 +229,7 @@ def test_future_sale_nominal_does_not_fund_share_purchase(caplog):
     receipt = ExecutionReceipt('F', 'SELL', 'sell', 'FILL', 1, 1, {}, amounts)
     executor.submit_order.return_value = receipt
     with caplog.at_level(logging.INFO):
-        outcome = market.execute('dst', sell, data, executor)
+        outcome = market.execute('dst', sell, data, executor, before_submit=lambda: None)
     assert outcome.state == ExecutionState.FINISHED
     assert outcome.receipts == (receipt,)
     assert 'Confirmed futures commission: uid=F currency=rub amount=2.5' in caplog.text
@@ -246,6 +258,7 @@ def test_quantity_executor_preserves_known_boundary_between_failures(error, reas
     executor = create_autospec(OrderExecutor, instance=True, spec_set=True)
     executor.submit_order.side_effect = error
     plan = explicit_order({'F': D(4)}, destination(), {'F': future_rule()})
-    result = market.execute('dst', plan, create_autospec(ExecutionData, instance=True), executor)
+    result = market.execute('dst', plan, create_autospec(ExecutionData, instance=True), executor,
+                            before_submit=lambda: None)
     assert result.reason == reason
     executor.submit_order.assert_called_once()

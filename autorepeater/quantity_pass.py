@@ -88,22 +88,21 @@ def _rule_identity(rule: TradeRules) -> tuple:
     return rule.instrument_type, rule.currency.lower(), rule.lot
 
 
-def _sell_capacity(snapshot: ExecutionSnapshot, uid: str, rule: TradeRules | None) -> int | None:
-    """Positive lots are eligible, zero is finally excluded, None may become available."""
-    kind = _held_types(snapshot).get(uid)
+def _coverage_eligibility(kind: InstrumentType | None, held: Decimal,
+                          rule: TradeRules | None) -> bool | None:
+    """Classify before asking for free lots; None means admission is unconfirmed."""
     if kind in (InstrumentType.CURRENCY, InstrumentType.FUTURE) and (
             rule is None or rule.instrument_type == kind):
-        return 0
+        return False
     if rule is None:
         return None
-    held = snapshot.quantities[uid]
     if rule.currency.lower() != 'rub' or rule.lot > 0 and held < rule.lot:
-        return 0
+        return False
     if kind in (None, InstrumentType.OTHER) or rule.instrument_type != kind:
         return None
     if not (rule.api_trade_available and rule.bestprice_order_available and rule.sell_available):
         return None
-    return available_sell_lots(snapshot, uid, rule) or None
+    return True
 
 
 def _candidate(uid: str, quote: SellQuote, fee: SaleFeeEstimate,
@@ -352,11 +351,17 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
                 rule = self.rules.get(uid)
             else:
                 rule = self._rule(uid, 'SELL', cached=True)
-            capacity = _sell_capacity(self.destination, uid, rule)
-            if capacity == 0:
+            eligibility = _coverage_eligibility(kind, self.destination.quantities[uid], rule)
+            if eligibility is False:
                 continue
             fee = self.fees.get(uid)
-            if capacity is None or uid in self.fees and (fee is None or fee.lot_size != rule.lot):
+            if eligibility is None or (
+                    uid in self.fees and (fee is None or fee.lot_size != rule.lot)):
+                temporary = True
+                continue
+            self._load_availability()
+            capacity = available_sell_lots(self.destination, uid, rule)
+            if not capacity:
                 temporary = True
                 continue
             candidate = self._cover_quote(uid, rule, capacity)
@@ -373,7 +378,6 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         rub = self._confirmed_rub()
         if rub is None or rub >= ZERO:
             return None, 'cash_unknown' if rub is None else 'not_required'
-        self._load_availability()
         candidates, rules, temporary = self._coverage_facts()
         return self._make_plan(QuantityFacts(
             self.timing.calendar(), False, rub=rub, coverage=candidates,
@@ -400,15 +404,19 @@ class QuantityPass:  # pylint: disable=too-many-instance-attributes,too-few-publ
         rub = self._confirmed_rub()
         if rub is None or rub >= ZERO or rub != old_rub:
             return None
-        self._load_availability()
         uid = intent.uid
         rule = self._rule(uid, 'SELL', cached=False)
         if rule is None:
             return None
         self.rules[uid] = rule
-        capacity = _sell_capacity(self.destination, uid, rule)
         signature, quote = self.quotes[uid]
-        if not capacity or signature != _rule_identity(rule):
+        if (signature != _rule_identity(rule) or not _coverage_eligibility(
+                _held_types(self.destination).get(uid), self.destination.quantities.get(uid, ZERO),
+                rule)):
+            return None
+        self._load_availability()
+        capacity = available_sell_lots(self.destination, uid, rule)
+        if not capacity:
             return None
         candidate = _candidate(uid, quote, self.fees[uid], capacity)
         _, lots = choose_coverage((candidate,), rub.copy_negate())

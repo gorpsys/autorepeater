@@ -60,6 +60,15 @@ def test_rub_ledger_excludes_only_matched_futures_nominals(monkeypatch):
     assert posted_rub(monkeypatch, operations[:-1], fills) == (D('1000000'), D('1000000.50'))
 
 
+def test_rub_ledger_waits_for_the_executed_trade_history(monkeypatch):
+    """Matching the old RUB deposit alone does not confirm that the history caught up."""
+    operations = [operation('deposit', neo.INPUT, '1000000')]
+    fills = (filled_order('BUY', '397.009658700'),)
+    assert posted_rub(monkeypatch, operations, fills) is None
+    operations.append(replace(operation('trade-1', BUY, '0'), payment=None))
+    assert posted_rub(monkeypatch, operations, fills) == (D('1000000'), D('1000000'))
+
+
 @pytest.mark.parametrize('trade', [
     replace(operation('trade-1', BUY, '-397.009659'), instrument_uid='other'),
     replace(operation('trade-1', BUY, '-397.009659'), quantity=1),

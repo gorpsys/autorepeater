@@ -16,7 +16,9 @@ from autorepeater.strategy_data import (
 from autorepeater.strategy_plan import ZERO, exact_sum
 from autorepeater.tinvest_diagnostics import log_get_max_lots_failure
 from autorepeater.tinvest_requests import call_api
-from autorepeater.tinvest_values import decimal_value, exact_quantity, instrument_type
+from autorepeater.tinvest_values import (
+    KNOWN_OTHER_INSTRUMENT_TYPES, decimal_value, exact_quantity, instrument_type,
+)
 from autorepeater.tinvest_validation import (
     sdk_bool as _bool, sdk_count as _count, sdk_text as _text,
 )
@@ -184,6 +186,8 @@ def _quantity_entry(raw, uid, kind):
 def _quantity_identity(raw, raw_kind, cash):
     """Check duplicate trading marks without requiring a money valuation."""
     kind = instrument_type(_text(raw_kind, 'portfolio instrument type'))
+    if kind == InstrumentType.OTHER and raw_kind not in KNOWN_OTHER_INSTRUMENT_TYPES:
+        raise ValueError('portfolio instrument type is unconfirmed')
     if cash or kind == InstrumentType.FUTURE:
         return kind, None, None, None
     price = getattr(raw, 'current_price', None)
@@ -277,9 +281,10 @@ def _free_position(record, quantity, is_configured_future):
         return ZERO
     if is_configured_future:
         return quantity if group == 'futures' and balance == quantity else ZERO
-    if group != 'securities' or getattr(row, 'exchange_blocked', None) is not False:
+    if (group != 'securities' or balance == 0
+            or getattr(row, 'exchange_blocked', None) is not False):
         return ZERO
-    return min(Decimal(balance), quantity)
+    return quantity
 
 
 def _trade_lot(value, uid, *, explicit):

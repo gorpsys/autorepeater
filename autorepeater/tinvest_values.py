@@ -7,6 +7,12 @@ from autorepeater.strategy_data import InstrumentType
 NANO_FACTOR = Decimal('1000000000')
 
 
+# Documented SDK types outside the supported order-planning categories.
+KNOWN_OTHER_INSTRUMENT_TYPES = frozenset((
+    'sp', 'option', 'clearing_certificate', 'index', 'commodity', 'dfa',
+))
+
+
 def instrument_type(value: str) -> InstrumentType:
     """Map SDK strings to stable categories without inventing unsupported types."""
     return {

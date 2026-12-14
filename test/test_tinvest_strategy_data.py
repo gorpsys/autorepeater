@@ -206,6 +206,18 @@ def test_future_identity_survives_missing_metadata_permission(client, data, kind
             data.get_instrument('uid')
 
 
+@pytest.mark.parametrize('fresh', [False, True])
+def test_full_future_metadata_rejects_conflicting_kind(client, data, fresh):
+    """A matching class and ticker do not repair conflicting full instrument types."""
+    client.instruments.get_instrument_by.return_value = InstrumentResponse(
+        instrument=Instrument(uid='uid', ticker='NEO', name='Test', instrument_type='futures',
+                              instrument_kind=SdkInstrumentType.INSTRUMENT_TYPE_SHARE,
+                              class_code='SPBDMFUT', lot=2, currency='RUB',
+                              api_trade_available_flag=True))
+    with pytest.raises(ValueError, match='conflicting instrument types'):
+        data.get_instrument('uid', fresh=fresh)
+
+
 def test_get_instrument_uses_uid_query_and_full_metadata(client, data):
     """The full lookup includes lot and currency without another search."""
     client.instruments.get_instrument_by.return_value = InstrumentResponse(

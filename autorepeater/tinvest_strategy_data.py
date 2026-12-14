@@ -25,7 +25,9 @@ from autorepeater.tinvest_requests import call_api
 from autorepeater.tinvest_diagnostics import log_request_error, log_response
 from autorepeater.tinvest_fx_data import TInvestFxData
 from autorepeater.tinvest_security_data import TInvestSecurityData
-from autorepeater.tinvest_values import decimal_value, instrument_type as _instrument_type
+from autorepeater.tinvest_values import (
+    KNOWN_OTHER_INSTRUMENT_TYPES, decimal_value, instrument_type as _instrument_type,
+)
 from autorepeater.valuation import ValuationSources
 
 
@@ -79,11 +81,10 @@ def portfolio_entry(position: PortfolioPosition) -> PortfolioEntry:
     )
 
 
-def _search_kind(instrument, raw_kind: InstrumentType) -> tuple[InstrumentType | None, bool]:
+def _reported_kind(instrument, raw_kind: InstrumentType) -> tuple[InstrumentType | None, bool]:
     sdk_kind = getattr(instrument, 'instrument_kind', None)
-    # These documented search types have no order-planning category of their own.
-    known_other = instrument.instrument_type in (
-        'sp', 'option', 'clearing_certificate', 'index', 'commodity', 'dfa')
+    known_other = (isinstance(instrument.instrument_type, str)
+                   and instrument.instrument_type in KNOWN_OTHER_INSTRUMENT_TYPES)
     if (not isinstance(sdk_kind, SdkInstrumentType)
             or sdk_kind == SdkInstrumentType.INSTRUMENT_TYPE_UNSPECIFIED):
         return (InstrumentType.OTHER if known_other else None), False
@@ -97,7 +98,7 @@ def instrument_matches(instruments) -> list[InstrumentMatch]:
     matches = []
     for instrument in instruments:
         raw_kind = _instrument_type(instrument.instrument_type)
-        reported, conflict = _search_kind(instrument, raw_kind)
+        reported, conflict = _reported_kind(instrument, raw_kind)
         matches.append(InstrumentMatch(
             uid=instrument.uid, ticker=instrument.ticker, name=instrument.name,
             instrument_type=raw_kind, class_code=instrument.class_code,
@@ -196,7 +197,11 @@ class TInvestStrategyData:
             if instrument is None:
                 warn_metadata_failure(uid, None, 'metadata_missing')
                 raise ValueError(f'instrument {uid}: instrument is missing')
-            info = _instrument_info(instrument, _instrument_type(instrument.instrument_type))
+            raw_kind = _instrument_type(instrument.instrument_type)
+            reported, conflict = _reported_kind(instrument, raw_kind)
+            if conflict and InstrumentType.FUTURE in (raw_kind, reported):
+                raise ValueError(f'instrument {uid}: conflicting instrument types')
+            info = _instrument_info(instrument, raw_kind)
             if self._instrument_cache is not None:
                 logger.info('Loaded instrument metadata by UID: %s (not in current catalogs)', uid)
         if (not isinstance(info.api_trade_available, bool)

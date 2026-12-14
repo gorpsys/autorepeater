@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
+from functools import partial
 from unittest.mock import create_autospec
 
 import pytest
@@ -25,6 +26,9 @@ from autorepeater.strategy_data import (
 )
 from autorepeater.tinvest_strategy_data import TInvestStrategyData
 from autorepeater.valuation import SaleFeeEstimate, SecurityData, SellQuote, ValuationSources
+
+
+BOOK_TIME = datetime(2026, 12, 13, 5, tzinfo=UTC)
 
 
 @pytest.fixture(name='ports')
@@ -50,14 +54,16 @@ def fixture_ports(monkeypatch):
     execution.get_trade_rules.side_effect = lambda _id, uids, **_kw: {
         uid: rules[uid] for uid in uids}
     securities.get_cash_currency.return_value = 'rub'
-    securities.get_sell_quote.side_effect = lambda _uid: SellQuote(
-        ((D(10), 5),), D(0), datetime.now(UTC), InstrumentType.SHARE)
+    securities.get_sell_quote.return_value = SellQuote(
+        ((D(10), 5),), D(0), BOOK_TIME, InstrumentType.SHARE)
     securities.estimate_sale_fee.return_value = SaleFeeEstimate(D(10), D('0.5'), 1)
     monkeypatch.setattr(runner, '_create_sdk_client',
                         lambda *_args, **_kw: nullcontext(object()))
     monkeypatch.setattr(runner, 'TInvestStrategyData', lambda _sdk: data)
     monkeypatch.setattr(runner, 'TInvestExecutionData', lambda _sdk, _data: execution)
     monkeypatch.setattr(runner, 'TInvestOrderExecutor', lambda _sdk: executor)
+    monkeypatch.setattr(runner, 'ExecutionMarket',
+                        partial(execution_market.ExecutionMarket, clock=lambda: BOOK_TIME))
     return data, execution, executor, securities, fx
 
 
@@ -75,7 +81,7 @@ def snapshot(future, shares, rub):
 
 
 def launch(*, hour=9, debug=False, calendar=None, target_lots=1, **options):
-    """Pass a fixed aware calendar time and retain real broker observation time."""
+    """Pass a fixed aware calendar time independently of the quote clock."""
     fixed = datetime(2026, 12, 13, hour, 0, tzinfo=UTC)
     params = runner.RunnerParams(debug=debug, calendar_clock=calendar or (lambda: fixed))
     prepared = prepare_strategy('NEO', 'btcusdperpa')
@@ -716,13 +722,24 @@ def test_coverage_skips_ineligible_and_unconfirmed_assets(ports, failure, expect
     execution.get_trade_rules.return_value = (
         {} if failure == 'missing_rule' else {'share': replacement})
     if failure == 'quote_type':
-        securities.get_sell_quote.side_effect = lambda _uid: SellQuote(
-            ((D(10), 5),), D(0), datetime.now(UTC), InstrumentType.BOND)
+        securities.get_sell_quote.return_value = SellQuote(
+            ((D(10), 5),), D(0), BOOK_TIME, InstrumentType.BOND)
     if failure == 'fee_read':
         securities.estimate_sale_fee.side_effect = ExecutionDataError('commission unavailable')
     if failure == 'fee_lot':
         securities.estimate_sale_fee.return_value = SaleFeeEstimate(D(10), D('0.5'), 2)
     assert launch(hour=5).reason == expected
+    executor.submit_order.assert_not_called()
+
+
+def test_exhausted_coverage_needs_no_availability_read(ports):
+    """Futures without any eligible shares exhaust coverage from ownership alone."""
+    _, execution, executor, _, _ = ports
+    execution.get_destination.return_value = snapshot(1, 0, -17)
+    execution.with_availability.side_effect = TimeoutError()
+    outcome = launch(hour=5)
+    assert (outcome.state, outcome.reason) == (ExecutionState.NOOP, 'coverage_exhausted')
+    execution.with_availability.assert_not_called()
     executor.submit_order.assert_not_called()
 
 

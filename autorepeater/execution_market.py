@@ -208,8 +208,9 @@ def _execute_explicit_order(account_id, plan, executor, before_submit, dry_run):
     if not intents:
         return ExecutionOutcome(ExecutionState.NOOP, 'planning', 'no_orders')
     intent, = intents
-    if before_submit is not None:
-        before_submit()
+    if before_submit is None:
+        raise ValueError('explicit quantity orders require a submission guard')
+    before_submit()
     logger.info('Explicit order: uid=%s side=%s lots=%s reason=%s debug=%s',
                 intent.uid, intent.side, intent.lots, plan.strategy.decision.reason, dry_run)
     if dry_run:

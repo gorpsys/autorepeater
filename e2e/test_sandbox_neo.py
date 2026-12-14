@@ -101,12 +101,11 @@ def _futures_nominals(lot: int, fills: tuple[ExecutionReceipt, ...]):
     nominals = {}
     for fill in fills:
         total = fill.amounts.total if fill.amounts is not None else None
-        if total is None or total.currency != 'rub' or total.amount <= ZERO:
-            continue
-        amount = total.amount.copy_negate() if fill.side == 'BUY' else total.amount
-        rounded = amount.quantize(HISTORY_RUB_PRECISION, rounding=ROUND_HALF_UP)
-        nominals[(TRADE_OPERATIONS[fill.side], fill.uid)] = (
-            lot * fill.lots_executed, (amount, rounded))
+        amounts = (ZERO,)
+        if total is not None and total.currency == 'rub' and total.amount > ZERO:
+            amount = total.amount.copy_negate() if fill.side == 'BUY' else total.amount
+            amounts += (amount, amount.quantize(HISTORY_RUB_PRECISION, rounding=ROUND_HALF_UP))
+        nominals[(TRADE_OPERATIONS[fill.side], fill.uid)] = (lot * fill.lots_executed, amounts)
     return nominals
 
 
@@ -128,32 +127,37 @@ def _operation_payments(operations, account_id):
     return by_id.values()
 
 
+def _matches_trade(quantity, remaining, currency, amount, expected):
+    counts_valid = all(isinstance(value, int) and not isinstance(value, bool)
+                       for value in (quantity, remaining))
+    return (expected is not None and counts_valid and currency in ('', 'rub')
+            and quantity == expected[0] and remaining == 0 and amount in expected[1])
+
+
 def _rub_postings(payments, nominals):
     """Recognize trade records from confirmed futures fills and keep cash postings."""
     rub = []
     matched = set()
     for kind, uid, quantity, remaining, currency, amount in payments:
-        if currency != 'rub':
-            continue
-        if kind in RUB_CASH_OPERATIONS:
-            rub.append((kind, amount))
-            continue
         key = kind, uid
-        expected = nominals.get(key)
-        counts_valid = all(isinstance(value, int) and not isinstance(value, bool)
-                           for value in (quantity, remaining))
-        check(expected is not None and counts_valid
-              and quantity == expected[0] and remaining == 0 and amount in expected[1],
-              'NEO has a nonzero RUB posting other than deposit, broker fee, or variation margin')
-        check(key not in matched, 'NEO has ambiguous futures nominal for a confirmed fill')
-        matched.add(key)
-    return rub
+        if _matches_trade(quantity, remaining, currency, amount, nominals.get(key)):
+            check(key not in matched, 'NEO has ambiguous futures nominal for a confirmed fill')
+            matched.add(key)
+            continue
+        if currency == 'rub':
+            check(kind in RUB_CASH_OPERATIONS,
+                  'NEO has a nonzero RUB posting other than deposit, '
+                  'broker fee, or variation margin')
+            rub.append((kind, amount))
+    return rub if matched == nominals.keys() else None
 
 
-def _posted_rub(session, account_id, opened, through, nominals) -> tuple[Decimal, Decimal]:
+def _posted_rub(session, account_id, opened, through, nominals) -> tuple[Decimal, Decimal] | None:
     """Count each confirmed RUB posting once within the fixed run window."""
     operations = _executed_operations(session, account_id, opened, through)
     rub = _rub_postings(_operation_payments(operations, account_id), nominals)
+    if rub is None:
+        return None
     return (exact_sum(amount for kind, amount in rub if kind == INPUT),
             exact_sum(amount for _, amount in rub))
 
@@ -167,11 +171,12 @@ def _wait_rub(session, account_id, uid, expected, *, history=None):
             last_rub = _rub_snapshot(session, account_id, uid, expected)
             if last_rub is not None:
                 if history is None:
-                    deposits, posted = PAY_IN, PAY_IN
+                    ledger = PAY_IN, PAY_IN
                 else:
                     opened, nominals = history
-                    deposits, posted = _posted_rub(
+                    ledger = _posted_rub(
                         session, account_id, opened, datetime.now(timezone.utc), nominals)
+                deposits, posted = ledger if ledger is not None else (None, None)
                 session.records.append({'event': 'neo_sandbox_rub', 'portfolio': str(last_rub),
                                         'posted': str(posted), 'deposits': str(deposits),
                                         'quantity': str(expected)})
