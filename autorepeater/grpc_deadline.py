@@ -6,6 +6,7 @@ import grpc
 
 from autorepeater.read_budget import remaining_read_timeout
 from autorepeater.submission_guard import check_submission_guard
+from autorepeater.tinvest_portfolio_presence import record_portfolio_presence
 
 
 class _CallDetails(namedtuple('_CallDetails', (
@@ -35,4 +36,6 @@ class UnaryDeadlineInterceptor(grpc.UnaryUnaryClientInterceptor):  # pylint: dis
             client_call_details.method, timeout,
             client_call_details.metadata, client_call_details.credentials,
             client_call_details.wait_for_ready, client_call_details.compression)
-        return continuation(details, request)
+        call = continuation(details, request)
+        record_portfolio_presence(details.method, call)
+        return call

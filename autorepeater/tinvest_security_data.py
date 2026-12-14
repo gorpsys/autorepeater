@@ -21,7 +21,7 @@ from autorepeater.strategy_data import DataAccessError
 from autorepeater.strategy_plan import ZERO, exact_product, exact_sum
 from autorepeater.tinvest_diagnostics import call_once
 from autorepeater.tinvest_requests import call_api
-from autorepeater.tinvest_values import instrument_kind_fields
+from autorepeater.tinvest_validation import instrument_kind_fields
 from autorepeater.valuation import SaleFeeEstimate, SellQuote
 
 

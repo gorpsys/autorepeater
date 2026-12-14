@@ -2,13 +2,17 @@
 from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import call
+from unittest.mock import Mock, call
 
+import grpc
 import pytest
 from grpc import StatusCode
 from t_tech.invest import RequestError, schemas as sdk
+from t_tech.invest.grpc import operations_pb2
+from t_tech.invest.services import OperationsService
 
 from autorepeater.execution_data import ExecutionDataError
+from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
 from autorepeater.strategy_data import InstrumentType, PortfolioSnapshot
 from .test_tinvest_execution_data import entry, fixture_reads
 
@@ -22,6 +26,43 @@ def quantity_row(uid, kind, *, units=1, nano=0, blocked=False):
     return sdk.PortfolioPosition(
         instrument_uid=uid, instrument_type=kind, quantity=sdk.Quotation(units=units, nano=nano),
         blocked=blocked, blocked_lots=sdk.Quotation(units=0, nano=0))
+
+
+@pytest.mark.parametrize('missing', ['future_quantity', 'cash_quantity', 'blocked_lots',
+                                     'observer', None])
+def test_quantity_portfolio_preserves_wire_presence_through_sdk(reads, missing):
+    """Protobuf message omission must survive the SDK's zero-filled quotations."""
+    client, _, adapter = reads
+    response = operations_pb2.PortfolioResponse(account_id='account')
+    future = response.positions.add(instrument_uid='future', instrument_type='futures')
+    cash = response.positions.add(instrument_uid='rub', instrument_type='currency')
+    if missing != 'future_quantity':
+        future.quantity.SetInParent()
+    if missing != 'cash_quantity':
+        cash.quantity.SetInParent()
+    if missing != 'blocked_lots':
+        future.blocked_lots.SetInParent()
+    call_details = Mock(spec=grpc.Call)
+    call_details.initial_metadata.return_value = ()
+    call_details.trailing_metadata.return_value = ()
+    channel = Mock(spec=grpc.Channel)
+    channel.unary_unary.return_value.with_call.return_value = (response, call_details)
+    if missing == 'observer':
+        client.operations = OperationsService(channel, ())
+        with pytest.raises(ExecutionDataError, match='wire field presence'):
+            adapter.get_destination('account', explicit_quantities=True, position_uid='future')
+        return
+    intercepted = grpc.intercept_channel(channel, UnaryDeadlineInterceptor())
+    client.operations = OperationsService(intercepted, ())
+
+    snapshot = adapter.get_destination('account', explicit_quantities=True, position_uid='future')
+    assert snapshot.ownership_confirmed is (missing != 'future_quantity')
+    assert snapshot.quantities == ({} if missing == 'future_quantity' else {'future': D(0)})
+    assert snapshot.unconfirmed_cash_uids == (('rub',) if missing == 'cash_quantity' else ())
+    if missing != 'future_quantity':
+        assert snapshot.portfolio.positions[0].blocked_lots == (
+            None if missing == 'blocked_lots' else D(0))
+    channel.unary_unary.return_value.with_call.assert_called_once()
 
 
 def test_quantity_snapshot_keeps_configured_uid_and_signed_cash_without_get_positions(reads):
@@ -217,6 +258,16 @@ def test_explicit_future_trade_rules_read_only_caps_for_required_side(reads, sid
     assert rule.sell_max_lots == (2 if side == 'SELL' else 0)
     assert client.orders.get_max_lots.call_count == (side == 'SELL')
     data.get_instrument.assert_called_once_with('uid', fresh=True)
+
+
+def test_explicit_rules_require_a_confirmed_settlement_currency(reads):
+    """An unrecognized code is incomplete, rather than a confirmed foreign currency."""
+    client, data, adapter = reads
+    data.get_instrument.return_value = replace(data.get_instrument.return_value, currency='???')
+    with pytest.raises(ValueError, match='invalid monetary currency'):
+        adapter.get_trade_rules('account', ['uid'], side='SELL')
+    client.market_data.get_trading_status.assert_not_called()
+    client.orders.get_max_lots.assert_not_called()
 
 
 @pytest.mark.parametrize('case', ['unknown_side', 'bad_lot', 'unknown_limit', 'failed_limit'])

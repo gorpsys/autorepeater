@@ -24,9 +24,8 @@ from autorepeater.tinvest_requests import call_api
 from autorepeater.tinvest_diagnostics import log_request_error, log_response
 from autorepeater.tinvest_fx_data import TInvestFxData
 from autorepeater.tinvest_security_data import TInvestSecurityData
-from autorepeater.tinvest_values import (
-    decimal_value, instrument_kind_fields, instrument_type as _instrument_type,
-)
+from autorepeater.tinvest_validation import instrument_kind_fields
+from autorepeater.tinvest_values import decimal_value, instrument_type as _instrument_type
 from autorepeater.valuation import ValuationSources
 
 

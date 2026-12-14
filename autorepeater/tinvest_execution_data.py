@@ -1,9 +1,13 @@
 """Read SDK state using the unit/availability evidence in docs/execution-adapter.md."""
 from dataclasses import replace
 from decimal import Decimal
+from inspect import unwrap
+from itertools import repeat
 
 from t_tech.invest import GetMaxLotsRequest, OrderExecutionReportStatus, RequestError
+from t_tech.invest.services import OperationsService
 
+from autorepeater.cash_facts import currency_code
 from autorepeater.execution_data import (
     AccountReadiness, ActiveOrder, ExecutionDataError, ExecutionSnapshot, TradeRules,
 )
@@ -15,6 +19,9 @@ from autorepeater.strategy_data import (
 )
 from autorepeater.strategy_plan import ZERO, exact_sum
 from autorepeater.tinvest_diagnostics import log_get_max_lots_failure
+from autorepeater.tinvest_portfolio_presence import (
+    PositionFieldPresence, capture_portfolio_presence,
+)
 from autorepeater.tinvest_requests import call_api
 from autorepeater.tinvest_values import (
     KNOWN_OTHER_INSTRUMENT_TYPES, decimal_value, exact_quantity, instrument_type,
@@ -24,6 +31,7 @@ from autorepeater.tinvest_validation import (
 )
 
 NANO = Decimal('0.000000001')
+_SDK_OPERATIONS_SERVICE = unwrap(OperationsService)
 
 
 def _decimal(value, field, nonnegative=False):
@@ -169,10 +177,12 @@ def _matches_account(response, account_id):
     return not isinstance(returned, str) or not returned or returned == account_id
 
 
-def _quantity_entry(raw, uid, kind):
+def _quantity_entry(raw, uid, kind, presence):
     """Ownership reads require units, including for an instrument with no price mark."""
+    if not presence.quantity:
+        raise ValueError('portfolio quantity was not transmitted')
     price_currency = getattr(getattr(raw, 'current_price', None), 'currency', '')
-    blocked_lots = getattr(raw, 'blocked_lots', None)
+    blocked_lots = getattr(raw, 'blocked_lots', None) if presence.blocked_lots else None
     try:
         blocked_lots = exact_quantity(blocked_lots, 'portfolio blocked lots')
     except ValueError:
@@ -205,14 +215,23 @@ def _quantity_identity(raw, raw_kind, *, cash, configured):
             currency.lower() if isinstance(currency, str) else '', mark)
 
 
-def _quantity_portfolio(response, account_id, position_uid):
-    """Accept a signed cash error independently of full, consistent traded holdings."""
+def _quantity_portfolio(response, account_id, position_uid, presence):
+    """Validate complete broker rows before applying their wire presence facts."""
     rows = getattr(response, 'positions', None)
-    complete = _matches_account(response, account_id) and isinstance(rows, (list, tuple))
-    if not complete:
+    if not _matches_account(response, account_id) or not isinstance(rows, (list, tuple)):
         return PortfolioSnapshot(()), {}, False, ()
+    if presence is None:
+        presence = repeat(PositionFieldPresence(True, True), len(rows))
+    elif len(presence) != len(rows):
+        return PortfolioSnapshot(()), {}, False, ()
+    return _quantity_entries(zip(rows, presence, strict=True), position_uid)
+
+
+def _quantity_entries(rows, position_uid):
+    """Accept a signed cash error independently of consistent traded holdings."""
+    complete = True
     entries, quantities, identities, cash_errors = [], {}, {}, []
-    for raw in rows:
+    for raw, fields in rows:
         uid = getattr(raw, 'instrument_uid', None)
         raw_kind = getattr(raw, 'instrument_type', None)
         cash = raw_kind == 'currency' and (position_uid is None or uid != position_uid)
@@ -221,7 +240,7 @@ def _quantity_portfolio(response, account_id, position_uid):
             identity = _quantity_identity(raw, raw_kind, cash=cash, configured=uid == position_uid)
             if identities.setdefault(uid, identity) != identity:
                 complete = False
-            entry = _quantity_entry(raw, uid, identity[0])
+            entry = _quantity_entry(raw, uid, identity[0], fields)
         except ValueError:
             if cash:
                 cash_errors.append(uid if isinstance(uid, str) and uid else None)
@@ -375,9 +394,13 @@ class TInvestExecutionData:
             active, ready, valuation.fx if valuation is not None else None)
 
     def _quantity_destination(self, account_id, position_uid, need_available):
-        response = _read(self._client.operations.get_portfolio, account_id=account_id)
+        operations = self._client.operations
+        with capture_portfolio_presence() as presence:
+            response = _read(operations.get_portfolio, account_id=account_id)
+        if presence.positions is None and issubclass(type(operations), _SDK_OPERATIONS_SERVICE):
+            raise ExecutionDataError('portfolio wire field presence is unavailable')
         portfolio, quantities, complete, cash_errors = _quantity_portfolio(
-            response, account_id, position_uid)
+            response, account_id, position_uid, presence.positions)
         snapshot = ExecutionSnapshot(
             portfolio, ZERO, quantities, {}, {}, {}, (), complete,
             ownership_confirmed=complete, unconfirmed_cash_uids=cash_errors)
@@ -413,6 +436,8 @@ class TInvestExecutionData:
             raise ValueError(f'instrument {uid}: metadata UID mismatch')
         lot = _trade_lot(info.lot, uid, explicit=side is not None)
         currency = _text(info.currency, f'instrument {uid}.currency')
+        if side is not None:
+            currency = currency_code(currency)
         metadata_api = (info.api_trade_available is True if side is not None else
                         _bool(info.api_trade_available, f'instrument {uid}.api_trade_available'))
         api, bestprice = self._trading_status(uid, allow_unavailable=side is not None)
