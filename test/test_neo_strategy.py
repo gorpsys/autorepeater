@@ -69,7 +69,7 @@ def test_prepare_load_and_events(monkeypatch):
     """The default config is selected by its exact filename stem."""
     monkeypatch.delenv('NEO_CONFIG_DIR', raising=False)
     strategy = create_strategy(prepare_strategy('NEO', 'btcusdperpa'))
-    assert strategy.config.target_lots == 1
+    assert strategy.config.target_lots == 20
     data = create_autospec(StrategyData, instance=True, spec_set=True)
     expected = instrument()
     data.find_instruments.return_value = [

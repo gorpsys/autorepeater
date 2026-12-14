@@ -1,5 +1,6 @@
 """Observe a real intraday NEO position and reconcile its posted RUB ledger."""
 import os
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
@@ -11,6 +12,7 @@ from autorepeater.cash_facts import currency_code
 from autorepeater.execution import (
     ExecutionOutcome, ExecutionReceipt, ExecutionState, SETTLEMENT_TIMEOUT,
 )
+from autorepeater.neo_config import NeoConfig
 from autorepeater.read_budget import read_deadline
 from autorepeater.runner import Runner, RunnerParams
 from autorepeater.strategies import prepare_strategy
@@ -211,6 +213,9 @@ def test_neo_intraday_buy_sell_and_rub_postings(
     session, _ = live
     monkeypatch.delenv('NEO_CONFIG_DIR', raising=False)
     prepared = prepare_strategy('NEO', 'btcusdperpa')
+    config = prepared.prepared_source
+    assert isinstance(config, NeoConfig)
+    prepared = replace(prepared, prepared_source=replace(config, target_lots=1))
     instrument = safe_call(create_strategy(prepared).load_snapshot, data=session.data)
     check(isinstance(instrument, InstrumentInfo) and instrument.ticker == 'BTCUSDperpA'
           and instrument.instrument_type is InstrumentType.FUTURE,

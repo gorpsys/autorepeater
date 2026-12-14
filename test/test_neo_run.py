@@ -85,10 +85,9 @@ def launch(*, hour=9, debug=False, calendar=None, target_lots=1, **options):
     fixed = datetime(2026, 12, 13, hour, 0, tzinfo=UTC)
     params = runner.RunnerParams(debug=debug, calendar_clock=calendar or (lambda: fixed))
     prepared = prepare_strategy('NEO', 'btcusdperpa')
-    if target_lots != 1:
-        config = prepared.prepared_source
-        assert isinstance(config, NeoConfig)
-        prepared = replace(prepared, prepared_source=replace(config, target_lots=target_lots))
+    config = prepared.prepared_source
+    assert isinstance(config, NeoConfig)
+    prepared = replace(prepared, prepared_source=replace(config, target_lots=target_lots))
     return runner.Runner('synthetic', prepared, 'dst', params, **options).run_sync()
 
 

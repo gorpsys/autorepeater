@@ -847,7 +847,7 @@ draft = neo.build_plan(snapshot, context)
 destination = ExecutionSnapshot(PortfolioSnapshot(()), Decimal(0), {}, {}, {}, {}, (), True)
 plan, _, _ = finalize_strategy_plan(
     draft, context, {}, destination, profile=neo.allocation_profile(snapshot))
-assert plan.explicit_quantities and plan.target.quantities == {'future': Decimal(1)}
+assert plan.explicit_quantities and plan.target.quantities == {'future': Decimal(20)}
 assert neo.event_accounts('dst') == ('dst',)
 assert data.mock_calls == []
 

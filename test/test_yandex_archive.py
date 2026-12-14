@@ -716,24 +716,24 @@ with patch('t_tech.invest.Client', side_effect=AssertionError('SDK client forbid
     no_execution = ExecutionOutcome(ExecutionState.NOOP, 'finished', 'no_execution')
     with patch.object(runner.TInvestOrderExecutor, 'submit_order',
                       side_effect=AssertionError('trading forbidden')) as trade:
-        # Exercise the actual handler and its saved prepared default, with no SDK lifecycle.
-        with patch.object(serverless, 'Runner', autospec=True) as launch:
+        with patch.object(serverless, 'Runner', autospec=True, spec_set=True) as launch, \
+                patch.dict(os.environ, {'INVEST_TOKEN': 'test-token'}):
             launch.return_value.run_sync.return_value = no_execution
-            result = handler.handler({'queryStringParameters': {
-                'dst': 'destination', 'token': 'test-token'}}, None)
-            assert result['body'] == 'Success sync, BALANCED destination!'
+            result = handler.handler({'messages': [{'event_metadata': {
+                'event_type': 'yandex.cloud.events.serverless.triggers.TimerMessage'}}]}, None)
+            assert result['body'] == 'Success sync, BALANCED 2141399550!'
             assert result['headers']['X-Execution-Outcome'] == 'NOOP'
-            launch.assert_called_once()
-            assert launch.call_args.kwargs['dst'] == 'destination'
-            assert launch.call_args.kwargs['token'] == 'test-token'
-            balanced = create_strategy(launch.call_args.kwargs['prepared_strategy'])
-            assert balanced.source.name == 'BALANCED'
+            primary, scheduled = (item.kwargs for item in launch.call_args_list)
+            assert (primary['dst'], scheduled['dst']) == ('2141399550', '2193248994')
+            neo = create_strategy(scheduled['prepared_strategy'])
+            assert neo.config.ticker == 'BTCUSDperpA' and neo.config.target_lots == 20
+            balanced = create_strategy(primary['prepared_strategy'])
             assert [(item.algoritm, item.src, item.weight)
                     for item in balanced.source.components] == [
                 ('INDEX', 'IMOEX', Decimal('0.684210526')),
                 ('INDEX', 'OBLG', Decimal('0.210526316')),
                 ('INDEX', 'GOLD', Decimal('0.105263158'))]
-            assert launch.return_value.method_calls == [call.run_sync()]
+            assert launch.return_value.method_calls == [call.run_sync(), call.run_sync()]
         account = create_strategy(prepare_strategy('ACCOUNT', '2193248994'))
         assert account.src == '2193248994' and account.config.reserve == Decimal('0.01')
         for name in ('IMOEX', 'OBLG', 'GOLD', 'TMON'):
