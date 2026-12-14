@@ -468,7 +468,11 @@ class TInvestExecutionData:
                 raise
             LOGGER.info('Trading status could not be confirmed for instrument %s', uid)
             return False, False
-        if getattr(status, 'instrument_uid', None) != uid:
+        status_uid = getattr(status, 'instrument_uid', None)
+        if allow_unavailable and status_uid in (None, ''):
+            LOGGER.info('Trading status has no identity for instrument %s', uid)
+            return False, False
+        if status_uid != uid:
             raise ValueError(f'instrument {uid}: trading status UID mismatch')
         api = getattr(status, 'api_trade_available_flag', None)
         bestprice = getattr(status, 'bestprice_order_available_flag', None)

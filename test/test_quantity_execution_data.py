@@ -290,19 +290,25 @@ def test_explicit_sell_keeps_identity_when_separate_admission_is_unconfirmed(rea
 
 
 @pytest.mark.parametrize('side', ['BUY', 'SELL'])
-def test_missing_trading_status_defers_only_explicit_trade_not_instrument_identity(reads, side):
-    """A failed permission lookup leaves the already confirmed instrument usable as facts."""
+@pytest.mark.parametrize('missing_uid', [False, True])
+def test_missing_trading_status_defers_only_explicit_trade_not_instrument_identity(
+        reads, side, missing_uid):
+    """An unavailable or incomplete permission lookup preserves confirmed identity."""
     client, data, adapter = reads
     data.get_instrument.return_value = replace(
         data.get_instrument.return_value, instrument_type=InstrumentType.FUTURE,
         class_code='SPBDMFUT', buy_available=True, sell_available=True)
-    client.market_data.get_trading_status.side_effect = RequestError(StatusCode.UNAVAILABLE, '', ())
+    status = client.market_data.get_trading_status
+    if missing_uid:
+        status.return_value.instrument_uid = ''
+    else:
+        status.side_effect = RequestError(StatusCode.UNAVAILABLE, '', ())
     rule = adapter.get_trade_rules('account', ['uid'], side=side)['uid']
     assert rule.instrument_type is InstrumentType.FUTURE and rule.class_code == 'SPBDMFUT'
     assert (rule.currency, rule.lot) == ('rub', 10)
     assert not rule.api_trade_available and not rule.bestprice_order_available
     client.orders.get_max_lots.assert_not_called()
-    with pytest.raises(ExecutionDataError):
+    with pytest.raises(ValueError if missing_uid else ExecutionDataError):
         adapter.get_trade_rules('account', ['uid'])
 
 
