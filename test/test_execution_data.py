@@ -26,6 +26,7 @@ def test_neutral_snapshot_and_rules():
     assert [field.name for field in fields(rules)] == [
         'lot', 'currency', 'api_trade_available', 'bestprice_order_available',
         'buy_money_amount', 'buy_max_lots', 'sell_max_lots',
+        'instrument_type', 'class_code', 'buy_available', 'sell_available',
     ]
     assert issubclass(ExecutionDataError, Exception)
 
@@ -33,12 +34,15 @@ def test_neutral_snapshot_and_rules():
 def test_read_port_has_no_write_surface():
     """Protocol declares account-dependent reads only."""
     assert {name for name in vars(ExecutionData) if not name.startswith('_')} == {
-        'get_readiness', 'get_destination', 'get_trade_rules',
+        'get_readiness', 'get_active_orders', 'get_destination', 'get_trade_rules',
+        'with_availability',
     }
     # Exercise Protocol default bodies as well as concrete implementations.
     assert ExecutionData.get_destination(None, 'account') is None
     assert ExecutionData.get_trade_rules(None, 'account', ()) is None
     assert ExecutionData.get_readiness(None, 'account', timeout=1) is None
+    assert ExecutionData.get_active_orders(None, 'account') is None
+    assert ExecutionData.with_availability(None, 'account', None) is None
 
 
 @pytest.mark.parametrize('loading,portfolio,positions,orders',

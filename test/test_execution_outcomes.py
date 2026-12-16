@@ -18,12 +18,31 @@ from autorepeater.cash_facts import MoneyAmount, SecurityQuote, SecurityQuoteUni
 from autorepeater.cash_pools import (
     CashPools, reconcile_rub_sale_cash, reconcile_sale_cash, split_cash,
 )
-from autorepeater.execution import ExecutionState, OrderExecutionError, OrderExecutor, execute_plan
+from autorepeater.execution import (
+    ExecutionReceipt, ExecutionState, OrderExecutionError, OrderExecutor, execute_plan,
+    execute_quantity_order,
+)
 from autorepeater.execution_data import ExecutionData, ExecutionDataError
 from autorepeater.execution_market import _Ledger, _exchange_cash, _sale_fee
 from autorepeater.fx_data import ORDER_BOOK_MAX_AGE_SECONDS
 from autorepeater.order_intent import OrderIntent
 from autorepeater.order_plan import OrderPlan, build_order_plan
+
+
+@pytest.mark.parametrize('uid,expected', [('A', 'insufficient_collateral'), ('other', None)])
+def test_rejection_reason_requires_a_matching_receipt(uid, expected):
+    """Only a compatible rejection can provide its safe broker reason."""
+    intent = OrderIntent('A', 'BUY', 1, 1, {(): D(1)}, explicit_quantities=True)
+    executor = create_autospec(OrderExecutor, instance=True, spec_set=True)
+    executor.submit_order.return_value = ExecutionReceipt(
+        uid, 'BUY', '', 'REJECTED', 1, 0, {}, rejection_reason='insufficient_collateral')
+
+    outcome = execute_quantity_order('dst', intent, executor)
+
+    assert outcome.state == ExecutionState.DEFERRED
+    assert outcome.reason == ('order_rejected' if expected else 'submission_uncertain')
+    assert outcome.rejection_reason == expected
+    assert not outcome.receipts
 
 
 def test_opposing_virtual_changes_produce_noop():

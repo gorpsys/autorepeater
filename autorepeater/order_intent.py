@@ -13,6 +13,7 @@ class OrderIntent:
     lots: int
     lot_size: int
     pieces: dict[tuple[int, ...], Decimal]
+    explicit_quantities: bool = False
 
 
 def validate_intent(intent: object) -> None:
@@ -21,6 +22,8 @@ def validate_intent(intent: object) -> None:
         raise ValueError('intent requires a UID')
     if intent.side not in ('BUY', 'SELL'):
         raise ValueError('intent side must be BUY or SELL')
+    if not isinstance(intent.explicit_quantities, bool):
+        raise ValueError('intent quantity mode must be bool')
     for value in (intent.lots, intent.lot_size):
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError('intent lots and lot_size must be positive integers')

@@ -108,22 +108,28 @@ class CashBound:
     amount: MoneyAmount
 
 
-def _matches_order_amounts(receipt: ExecutionReceipt, fields: OrderAmounts) -> bool:
+def _matches_executed_amounts(receipt: ExecutionReceipt, fields: OrderAmounts) -> bool:
     if any(not isinstance(value, str) or not value for value in (fields.uid, fields.order_id)):
         return False
     identity_matches = ((receipt.uid, receipt.side, receipt.order_id)
                         == (fields.uid, fields.side, fields.order_id))
-    if fields.side not in ('BUY', 'SELL') or receipt.status != 'FILL' or not identity_matches:
+    if fields.side not in ('BUY', 'SELL') or not identity_matches:
         return False
-    return (isinstance(fields.lots, int) and not isinstance(fields.lots, bool) and fields.lots > 0
-            and all(isinstance(value, int) and not isinstance(value, bool) and value == fields.lots
-                    for value in (receipt.lots_requested, receipt.lots_executed)))
+    requested, executed = receipt.lots_requested, receipt.lots_executed
+    if not all(isinstance(value, int) and not isinstance(value, bool)
+               for value in (fields.lots, requested, executed)):
+        return False
+    if fields.lots != executed or executed <= 0:
+        return False
+    if receipt.status == 'FILL':
+        return executed == requested
+    return receipt.status in ('PARTIALLYFILL', 'CANCELLED') and executed < requested
 
 
 def confirmed_order_commission(receipt: ExecutionReceipt) -> MoneyAmount | None:
-    """Read an independent commission from the fields of this exact FILL."""
+    """Read commission from the fields of this confirmed full or partial execution."""
     fields = receipt.amounts
-    if fields is None or not _matches_order_amounts(receipt, fields):
+    if fields is None or not _matches_executed_amounts(receipt, fields):
         return None
     fee = fields.executed_commission
     return fee if isinstance(fee, MoneyAmount) and fee.amount >= 0 else None
@@ -132,7 +138,7 @@ def confirmed_order_commission(receipt: ExecutionReceipt) -> MoneyAmount | None:
 def order_cash_bound(receipt: ExecutionReceipt, fields: OrderAmounts) -> CashBound | None:
     """Require a complete matching FILL and native money; no history lookup."""
     # Money incompleteness must not invalidate an otherwise factual order receipt.
-    if not _matches_order_amounts(receipt, fields):
+    if receipt.status != 'FILL' or not _matches_executed_amounts(receipt, fields):
         return None
     total, fee = fields.total, fields.executed_commission
     if (not isinstance(total, MoneyAmount) or total.amount < 0

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Protocol
 
-from autorepeater.strategy_data import PortfolioSnapshot
+from autorepeater.strategy_data import InstrumentType, PortfolioSnapshot
 
 if TYPE_CHECKING:
     from autorepeater.fx import FxSnapshot
@@ -54,6 +54,10 @@ class TradeRules:  # pylint: disable=too-many-instance-attributes
     buy_money_amount: Decimal
     buy_max_lots: int
     sell_max_lots: int
+    instrument_type: InstrumentType | None = None
+    class_code: str | None = None
+    buy_available: bool = True
+    sell_available: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +72,8 @@ class ExecutionSnapshot:  # pylint: disable=too-many-instance-attributes
     active_orders: tuple[ActiveOrder, ...]
     limits_ready: bool
     fx_snapshot: 'FxSnapshot | None' = None
+    ownership_confirmed: bool = True
+    unconfirmed_cash_uids: tuple[str | None, ...] = ()
 
 
 class ExecutionDataError(Exception):
@@ -80,9 +86,20 @@ class ExecutionData(Protocol):
     def get_readiness(self, account_id: str, *, timeout: float) -> AccountReadiness:
         """Read blockers only, within one positive finite timeout for all reads."""
 
+    def get_active_orders(self, account_id: str) -> tuple[ActiveOrder, ...]:
+        """Validate the full broker order list independently of cash and portfolio."""
+
+    # pylint: disable-next=too-many-arguments
     def get_destination(self, account_id: str, *,
-                        valuation: 'Valuation | None' = None) -> ExecutionSnapshot:
+                        valuation: 'Valuation | None' = None,
+                        explicit_quantities: bool = False, position_uid: str | None = None,
+                        need_available: bool = False) -> ExecutionSnapshot:
         """Read a fresh destination, including readiness and physical limits."""
 
-    def get_trade_rules(self, account_id: str, uids: Sequence[str]) -> dict[str, TradeRules]:
+    def with_availability(self, account_id: str, snapshot: ExecutionSnapshot, *,
+                          position_uid: str | None = None) -> ExecutionSnapshot:
+        """Read available cash and free positions without replacing confirmed holdings."""
+
+    def get_trade_rules(self, account_id: str, uids: Sequence[str], *,
+                        side: str | None = None) -> dict[str, TradeRules]:
         """Read current own caps and API/BESTPRICE permissions per instrument."""

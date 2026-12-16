@@ -7,6 +7,7 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 from test.test_strategy_contract import contract_case
+from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call, create_autospec, patch
 
 import pytest
@@ -36,7 +37,8 @@ def selection_environment(monkeypatch):
     monkeypatch.delenv('IMOEX_CONFIG_PATH', raising=False)
     monkeypatch.delenv('ACCOUNT_CONFIG_PATH', raising=False)
     monkeypatch.delenv('COMPOSITE_CONFIG_DIR', raising=False)
-    for name in ('ALGORITM', 'SRC_ACCOUNT', 'DST_ACCOUNT', 'INVEST_TOKEN', 't_token'):
+    for name in ('ALGORITM', 'SRC_ACCOUNT', 'DST_ACCOUNT', 'INVEST_TOKEN', 't_token',
+                 'NEO_CONFIG_DIR'):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(strategies, 'ALGORITHMS', dict(strategies.ALGORITHMS))
 
@@ -545,9 +547,11 @@ def test_cloud_requires_explicit_source(monkeypatch, query, algoritm):
 
 @pytest.mark.parametrize('event', [
     None, {}, {'queryStringParameters': None}, {'queryStringParameters': {}},
+    {'messages': None},
+    {'messages': [None, {'event_metadata': None}, {'event_metadata': {'event_type': 'other'}}]},
 ])
 def test_cloud_defaults_to_balanced(monkeypatch, event):
-    """A timer invocation prepares the exact ordered composition once."""
+    """An invocation without a timer message prepares the exact composition once."""
     monkeypatch.setenv('INVEST_TOKEN', 'synthetic-token')
     with patch.object(serverless, 'Runner', autospec=True) as runner, \
             patch.object(serverless, 'configure_yc_logging'), \
@@ -625,10 +629,11 @@ def test_cloud_destination_is_an_opaque_string(monkeypatch, dst):
     runner.return_value.run_sync.assert_called_once_with()
 
 
-@pytest.mark.parametrize('destination', [None, '', 'configured-account'])
+@pytest.mark.parametrize('destination', [None, '', '2141399550', 'configured-account'])
 @pytest.mark.parametrize('payload', ['', '{"queryStringParameters":{"dst":""}}'])
-def test_cloud_timer_event_keeps_destination_defaults(monkeypatch, destination, payload):
-    """The documented YC timer envelope has no top-level query parameters."""
+@pytest.mark.parametrize('primary', ['COMPOSITE', 'NEO'])
+def test_cloud_timer_runs_the_scheduled_neo_account(monkeypatch, destination, payload, primary):
+    """The standard schedule adds its own NEO account and ignores the timer payload."""
     # https://yandex.cloud/ru/docs/functions/concepts/trigger/timer#format
     event = {'messages': [{
         'event_metadata': {
@@ -643,15 +648,37 @@ def test_cloud_timer_event_keeps_destination_defaults(monkeypatch, destination, 
     monkeypatch.setenv('INVEST_TOKEN', 'synthetic-token')
     if destination is not None:
         monkeypatch.setenv('DST_ACCOUNT', destination)
+    if primary == 'NEO':
+        monkeypatch.setenv('ALGORITM', 'NEO')
+        monkeypatch.setenv('SRC_ACCOUNT', 'btcusdperpa')
+
+    def remaining_time():
+        return 90_000
+
     with patch.object(serverless, 'Runner', autospec=True, spec_set=True) as runner, \
             patch.object(serverless, 'configure_yc_logging'):
         runner.return_value.run_sync.return_value = NOOP
-        result = serverless.handler(event, None)
+        result = serverless.handler(event, SimpleNamespace(
+            get_remaining_time_in_millis=remaining_time))
     assert result['headers']['X-Execution-Outcome'] == 'NOOP'
-    prepared = runner.call_args.kwargs['prepared_strategy']
-    assert prepared.prepared_source.name == 'BALANCED'
-    assert runner.call_args.kwargs['dst'] == (destination or serverless.DEFAULT_DST_ACCOUNT)
-    runner.return_value.run_sync.assert_called_once_with()
+    primary_call = runner.call_args_list[0].kwargs
+    assert primary_call['dst'] == (destination or serverless.DEFAULT_DST_ACCOUNT)
+    prepared = primary_call['prepared_strategy']
+    if primary == 'COMPOSITE':
+        assert prepared.prepared_source.name == 'BALANCED'
+    else:
+        assert prepared.prepared_source.target_lots == 20
+    if primary == 'COMPOSITE' and primary_call['dst'] == '2141399550':
+        scheduled = runner.call_args_list[1].kwargs
+        assert scheduled['dst'] == '2193248994'
+        assert scheduled['token'] == primary_call['token'] == 'synthetic-token'
+        assert scheduled['remaining_time_millis'] is remaining_time
+        neo = strategies.create_strategy(scheduled['prepared_strategy'])
+        assert neo.config.ticker == 'BTCUSDperpA'
+        assert neo.config.target_lots == 20
+        assert runner.return_value.method_calls == [call.run_sync(), call.run_sync()]
+    else:
+        runner.return_value.run_sync.assert_called_once_with()
 
 
 @pytest.mark.parametrize('query', [None, {}, {'dst': '00123'}])
@@ -792,13 +819,14 @@ def test_registry_import_does_not_read_files_or_sdk(guarded_import_script):
     """A fresh process imports built-in registrations without filesystem or network I/O."""
     script = guarded_import_script(('t_tech', 'grpc'), '''
 from autorepeater.strategies import ALGORITHMS, prepare_strategy
-assert set(ALGORITHMS) == {'ACCOUNT', 'INDEX', 'COMPOSITE'}
-try:
-    prepare_strategy('ACCOUNT', '00123')
-except AssertionError as error:
-    assert str(error) == 'I/O forbidden'
-else:
-    raise AssertionError('ACCOUNT preparation must read its own settings')
+assert set(ALGORITHMS) == {'ACCOUNT', 'INDEX', 'COMPOSITE', 'NEO'}
+for algorithm, source in [('ACCOUNT', '00123'), ('NEO', 'btcusdperpa')]:
+    try:
+        prepare_strategy(algorithm, source)
+    except AssertionError as error:
+        assert str(error) == 'I/O forbidden'
+    else:
+        raise AssertionError(algorithm + ' preparation must read its own settings')
 ''')
     result = subprocess.run([sys.executable, '-c', script],
                             cwd=Path(__file__).resolve().parents[1],

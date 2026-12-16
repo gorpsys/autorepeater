@@ -12,6 +12,7 @@ from autorepeater.execution_data import ExecutionSnapshot, TradeRules
 from autorepeater.fx_funding import FundingInputs, FundingPlan, build_funding_plan
 from autorepeater.order_intent import OrderIntent, take_pieces, validate_intent
 from autorepeater.purchase_plan import purchase_intent_steps
+from autorepeater.strategy_data import InstrumentType
 from autorepeater.strategy_plan import (
     ZERO, StrategyPlan, TradeMode, allocate_floor, difference,
     exact_sum, finite_decimal, nodes, validate_map, validate_plan,
@@ -71,7 +72,9 @@ def validate_rules(rules: dict[str, TradeRules]) -> None:
         if not isinstance(rule.currency, str) or not rule.currency:
             raise ValueError(f'trade rules[{uid}]: invalid currency')
         if (not isinstance(rule.api_trade_available, bool)
-                or not isinstance(rule.bestprice_order_available, bool)):
+                or not isinstance(rule.bestprice_order_available, bool)
+                or not isinstance(rule.buy_available, bool)
+                or not isinstance(rule.sell_available, bool)):
             raise ValueError(f'trade rules[{uid}]: invalid permission')
         finite_decimal(rule.buy_money_amount, f'trade rules[{uid}].buy_money_amount')
         for cap in (rule.buy_max_lots, rule.sell_max_lots):
@@ -98,17 +101,29 @@ def _validate_ownership(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
 
 def _validate_target_marks(strategy: StrategyPlan,
                            ownership: dict[tuple[int, ...], dict[str, Decimal]],
-                           marks: dict[str, Decimal]) -> None:
+                           marks: dict[str, Decimal], futures: set[str]) -> None:
     """Check unassigned ownership and valuation for every node before any intent."""
     for node in nodes(strategy):
         for uid, quantity in node.unassigned.items():
             if ownership[node.path].get(uid, ZERO) < quantity:
                 raise ValueError(f'ownership missing unassigned UID {uid}')
         for uid in node.target.quantities:
-            if uid not in marks:
-                raise ValueError(f'marks missing target UID {uid}')
-            if marks[uid] <= 0 < node.target.quantities[uid]:
-                raise ValueError(f'positive mark required for target UID {uid}')
+            if uid in futures:
+                if not strategy.explicit_quantities:
+                    raise ValueError('ordinary targets cannot trade futures')
+                continue
+            _validate_monetary_mark(node.target, uid, marks, strategy.explicit_quantities)
+
+
+def _validate_monetary_mark(target, uid, marks, explicit):
+    if explicit:
+        if target.quantities[uid] > 0:
+            finite_decimal(target.prices.get(uid), 'sale target mark', positive=True)
+        return
+    if uid not in marks:
+        raise ValueError(f'marks missing target UID {uid}')
+    if marks[uid] <= 0 < target.quantities[uid]:
+        raise ValueError(f'positive mark required for target UID {uid}')
 
 
 def _validate_inputs(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
@@ -117,16 +132,47 @@ def _validate_inputs(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
     validate_plan(strategy)
     validate_map(snapshot.quantities, 'destination quantities')
     validate_map(snapshot.available_quantities, 'free quantities')
-    validate_map(snapshot.available_cash, 'available cash')
+    if not strategy.explicit_quantities:
+        validate_map(snapshot.available_cash, 'available cash')
     validate_map(marks, 'marks')
     validate_rules(rules)
     uids = _validate_ownership(strategy, snapshot, ownership)
-    _validate_target_marks(strategy, ownership, marks)
+    futures = _future_uids(snapshot, rules)
+    _validate_target_marks(strategy, ownership, marks, futures)
+    if strategy.explicit_quantities:
+        if not snapshot.ownership_confirmed:
+            raise ValueError('explicit quantities require confirmed ownership')
+        return
     for uid in uids:
+        if uid in futures:
+            continue
         if uid not in marks:
             raise ValueError(f'marks missing destination UID {uid}')
         if marks[uid] <= 0 < snapshot.quantities.get(uid, ZERO):
             raise ValueError(f'positive mark required for destination UID {uid}')
+
+
+def _future_uids(snapshot: ExecutionSnapshot, rules: dict[str, TradeRules]) -> set[str]:
+    return ({entry.uid for entry in snapshot.portfolio.positions
+             if entry.instrument_type == InstrumentType.FUTURE} |
+            {uid for uid, rule in rules.items() if rule.instrument_type == InstrumentType.FUTURE})
+
+
+def monetary_rule_uids(plan: OrderPlan) -> list[str]:
+    """Limit money and midpoint refreshes to the settled-money instruments."""
+    return sorted(set(plan.rules) - _future_uids(plan.snapshot, plan.rules))
+
+
+def validate_monetary_order_plan(plan: OrderPlan) -> None:
+    """Prevent a physical futures intent from reaching a cash-ledger executor."""
+    targets = {uid for node in nodes(plan.strategy) for uid in node.target.quantities}
+    intents = (*plan.buys, *plan.sells)
+    if plan.funding is not None:
+        intents += plan.funding.demands + tuple(item.intent for item in plan.funding.purchases)
+    if plan.strategy.explicit_quantities or any(intent.explicit_quantities for intent in intents):
+        raise ValueError('monetary execution does not accept explicit quantity orders')
+    if (targets | {intent.uid for intent in intents}) & _future_uids(plan.snapshot, plan.rules):
+        raise ValueError('monetary execution does not accept futures orders')
 
 
 def _sale_capacities(strategy: StrategyPlan,
@@ -135,6 +181,13 @@ def _sale_capacities(strategy: StrategyPlan,
     """Only unassigned holdings and rebalance-authorized leaf excess may be sold."""
     capacities = {}
     deltas = {}
+    if strategy.explicit_quantities:
+        if uid in strategy.target.quantities and strategy.decision.mode == TradeMode.REBALANCE:
+            delta = difference(ownership[strategy.path].get(uid, ZERO),
+                               strategy.target.quantities[uid])
+            if delta > ZERO:
+                return {strategy.path: delta}, {strategy.path: delta}
+        return capacities, deltas
     for node in nodes(strategy):
         held = ownership.get(node.path, {}).get(uid, ZERO)
         unassigned = node.unassigned.get(uid, ZERO)
@@ -156,15 +209,37 @@ def _sale_inputs(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
                                      dict[tuple[int, ...], Decimal],
                                      dict[tuple[int, ...], Decimal]]]:
     """Find eligible excess and owner bounds before lot and broker limits."""
+    futures = _future_uids(snapshot, rules)
     for uid, current in sorted(snapshot.quantities.items()):
+        if (strategy.explicit_quantities and uid not in strategy.target.quantities
+                or not strategy.explicit_quantities and uid in futures):
+            continue
         rule = rules.get(uid)
-        if (rule is None or rule.currency != 'rub' and not native or not rule.api_trade_available
-                or not rule.bestprice_order_available):
+        if not _sale_permitted(rule, native=native, explicit=strategy.explicit_quantities):
             yield uid, None, ZERO, {}, {}
             continue
         excess = max(ZERO, difference(current, strategy.target.quantities.get(uid, ZERO)))
         capacities, deltas = _sale_capacities(strategy, ownership, uid)
         yield uid, rule, min(excess, exact_sum(deltas.values())), capacities, deltas
+
+
+def _sale_permitted(rule, *, native, explicit):
+    if rule is None:
+        return False
+    currency = rule.currency.lower() if explicit else rule.currency
+    if currency != 'rub' and not native:
+        return False
+    return (rule.api_trade_available and rule.bestprice_order_available
+            and (not explicit or rule.sell_available))
+
+
+def available_sell_lots(snapshot: ExecutionSnapshot, uid: str, rule: TradeRules) -> int:
+    """Count only complete, free and broker-permitted own lots for an explicit sale."""
+    if (rule.lot <= 0 or not rule.api_trade_available or not rule.bestprice_order_available
+            or not rule.sell_available):
+        return 0
+    pieces = min(snapshot.available_quantities.get(uid, ZERO), snapshot.quantities.get(uid, ZERO))
+    return max(0, min(allocate_floor(pieces, Decimal(rule.lot)), rule.sell_max_lots))
 
 
 def iter_sale_steps(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
@@ -190,13 +265,7 @@ def _iter_sale_steps(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
         if rule is None:
             yield uid, None, 'unavailable', ZERO
             continue
-        with localcontext() as context:
-            context.prec = max(28, len(delta.as_tuple().digits) + 4)
-            rounded = int((delta / rule.lot).to_integral_value(rounding=ROUND_HALF_EVEN))
-        lots = min(rounded,
-                   allocate_floor(snapshot.available_quantities.get(uid, ZERO), Decimal(rule.lot)),
-                   allocate_floor(exact_sum(capacities.values()), Decimal(rule.lot)),
-                   rule.sell_max_lots)
+        lots = _physical_sale_lots(strategy, snapshot, uid, rule, delta, capacities)
         intent = None
         if lots:
             amount = Decimal(lots * rule.lot)
@@ -208,9 +277,21 @@ def _iter_sale_steps(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
                     for path, held in capacities.items()})
                 for path, quantity in extra.items():
                     pieces[path] = exact_sum((pieces.get(path, ZERO), quantity))
-            intent = OrderIntent(uid, 'SELL', lots, rule.lot, pieces)
+            intent = OrderIntent(uid, 'SELL', lots, rule.lot, pieces, strategy.explicit_quantities)
             validate_intent(intent)
         yield uid, intent, 'residual' if delta != Decimal(lots * rule.lot) else None, delta
+
+
+def _physical_sale_lots(strategy, snapshot, uid, rule, delta, capacities):
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    size = Decimal(rule.lot)
+    if strategy.explicit_quantities:
+        return min(allocate_floor(delta, size), available_sell_lots(snapshot, uid, rule))
+    with localcontext() as context:
+        context.prec = max(28, len(delta.as_tuple().digits) + 4)
+        rounded = int((delta / size).to_integral_value(rounding=ROUND_HALF_EVEN))
+    return min(rounded, allocate_floor(snapshot.available_quantities.get(uid, ZERO), size),
+               allocate_floor(exact_sum(capacities.values()), size), rule.sell_max_lots)
 
 
 def sale_intents(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
@@ -254,7 +335,11 @@ def prepare_order_preview(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
             for uid, quantity in node.unassigned.items():
                 area.setdefault(uid, quantity)
     _validate_inputs(strategy, snapshot, ownership, marks, rules)
-    cash = initial_rub_cash_pools(snapshot, rules, spending_limits(strategy, ownership, marks))
+    if strategy.explicit_quantities:
+        return ownership, {strategy.path: max(ZERO, snapshot.available_cash.get('rub', ZERO))}
+    monetary_marks = _monetary_marks(snapshot, marks, rules)
+    cash = initial_rub_cash_pools(
+        snapshot, rules, spending_limits(strategy, ownership, monetary_marks))
     money = {path: amounts['rub'] for path, amounts in cash.balances.items()}
     return ownership, money
 
@@ -269,13 +354,21 @@ def finish_order_plan(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
     # pylint: disable=too-many-arguments
     """Attach optional conditional funding after the executable preview."""
     ownership, money, sells, buys = preview
+    marks = dict(marks) if strategy.explicit_quantities else _monetary_marks(snapshot, marks, rules)
     funding_plan = None
     if funding is not None:
+        if strategy.explicit_quantities:
+            raise ValueError('explicit quantity plans do not use monetary funding')
         validate_rules(dict(funding.fx_rules))
         funding_plan = build_funding_plan(strategy, snapshot, ownership, marks, rules,
                                           spending_limits(strategy, ownership, marks), funding)
-    return OrderPlan(strategy, snapshot, ownership, dict(marks), dict(rules), money,
+    return OrderPlan(strategy, snapshot, ownership, marks, dict(rules), money,
                      sells, buys, funding_plan, sell_deltas)
+
+
+def _monetary_marks(snapshot, marks, rules):
+    futures = _future_uids(snapshot, rules)
+    return {uid: value for uid, value in marks.items() if uid not in futures}
 
 
 def build_order_plan(strategy: StrategyPlan, snapshot: ExecutionSnapshot,

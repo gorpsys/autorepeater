@@ -1,4 +1,20 @@
 """Shared strict scalar validation at the SDK read boundaries."""
+from t_tech.invest.schemas import InstrumentType as SdkInstrumentType
+
+from autorepeater.strategy_data import InstrumentType
+from autorepeater.tinvest_values import KNOWN_OTHER_INSTRUMENT_TYPES, instrument_type
+
+
+def instrument_kind_fields(value: str, sdk_kind: object
+                           ) -> tuple[InstrumentType, InstrumentType | None, bool]:
+    """Normalize the legacy string and the reported enum, retaining known conflicts."""
+    raw = instrument_type(value)
+    known_other = value in KNOWN_OTHER_INSTRUMENT_TYPES
+    if (not isinstance(sdk_kind, SdkInstrumentType)
+            or sdk_kind == SdkInstrumentType.INSTRUMENT_TYPE_UNSPECIFIED):
+        return raw, InstrumentType.OTHER if known_other else None, False
+    reported = instrument_type(sdk_kind.name.removeprefix('INSTRUMENT_TYPE_').lower())
+    return raw, reported, (known_other or raw is not InstrumentType.OTHER) and reported is not raw
 
 
 def sdk_text(value, field):

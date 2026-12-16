@@ -70,7 +70,7 @@ def test_instrument_models_separate_search_and_full_metadata():
     )
 
     assert {field.name for field in fields(InstrumentMatch)} == {
-        'uid', 'ticker', 'name', 'instrument_type', 'class_code'}
+        'uid', 'ticker', 'name', 'instrument_type', 'class_code', 'reported_kind', 'kind_conflict'}
     assert not hasattr(match, 'currency')
     assert not hasattr(match, 'lot')
     assert info.currency == 'RUB'

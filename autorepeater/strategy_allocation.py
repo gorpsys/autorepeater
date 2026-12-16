@@ -8,7 +8,7 @@ from autorepeater.strategy_plan import (
     AllocationProfile, exact_product, exact_sum, finite_decimal, validate_path,
     validate_map, validate_positions, validate_profile,
 )
-from autorepeater.strategy_data import PortfolioEntry
+from autorepeater.strategy_data import InstrumentType, PortfolioEntry
 
 
 @dataclass(frozen=True)
@@ -76,6 +76,8 @@ def component_weights(profiles, weights):
         raise ValueError('components: expected matching nonempty profile/weight tuples')
     for profile in profiles:
         validate_profile(profile)
+        if profile.explicit_quantities:
+            raise ValueError('explicit quantity profiles cannot be composite children')
     for weight in weights:
         finite_decimal(weight, 'component weight', positive=True)
     with localcontext() as context:
@@ -119,14 +121,16 @@ def build_marks(positions, profiles):
         validate_profile(profile)
         for uid, price in profile.prices.items():
             marks[uid] = max(marks.get(uid, price), price)
-    marks.update((entry.uid, entry.mark) for entry in positions)
+    marks.update((entry.uid, Decimal(0) if entry.instrument_type == InstrumentType.FUTURE
+                  else entry.mark) for entry in positions)
     return marks
 
 
 def position_value(positions, marks):
     """Value virtual holdings without introducing per-child nano rounding."""
     validate_positions(positions, marks)
-    return exact_sum(exact_product(entry.quantity, marks[entry.uid]) for entry in positions)
+    return exact_sum(exact_product(entry.quantity, marks[entry.uid]) for entry in positions
+                     if entry.instrument_type != InstrumentType.FUTURE)
 
 
 def recovered_capital(positions, profile, marks):

@@ -6,7 +6,7 @@ from typing import TypeVar
 from grpc import StatusCode
 from t_tech.invest import RequestError
 
-from autorepeater.grpc_deadline import remaining_read_timeout
+from autorepeater.read_budget import remaining_read_timeout
 from autorepeater.logging_config import logger
 from autorepeater.market_diagnostics import measure_rpc_part
 from autorepeater.tinvest_diagnostics import call_once

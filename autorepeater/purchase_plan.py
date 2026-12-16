@@ -6,6 +6,7 @@ from autorepeater.cash_pools import cash_bound
 from autorepeater.diagnostic_facts import PurchaseDeferred, preserve_step_stop
 from autorepeater.execution_data import ExecutionSnapshot, TradeRules
 from autorepeater.order_intent import OrderIntent, take_pieces, validate_intent
+from autorepeater.strategy_data import InstrumentType
 from autorepeater.strategy_plan import (
     ZERO, StrategyPlan, allocate_floor, difference, exact_product, exact_sum, leaves,
 )
@@ -13,6 +14,7 @@ from autorepeater.strategy_plan import (
 
 def _buy_allowed(rule: TradeRules, *, native: bool) -> bool:
     return ((native or rule.currency == 'rub')
+            and rule.instrument_type != InstrumentType.FUTURE
             and rule.api_trade_available and rule.bestprice_order_available)
 
 
@@ -86,6 +88,8 @@ def funding_candidates(strategy: StrategyPlan, ownership: dict[tuple[int, ...], 
     never orders authorized for submission; the funding planner checks current
     caps for immediate purchases and requires a refresh for dependent ones.
     """
+    if strategy.explicit_quantities:
+        return ()
     state = (strategy, ownership, marks, rules, money, quantities, {},
              exact_sum(money.values()), ZERO)
     candidates = [item for uid in sorted(strategy.target.quantities)
@@ -95,12 +99,35 @@ def funding_candidates(strategy: StrategyPlan, ownership: dict[tuple[int, ...], 
                                                     key=lambda item: (-item[0], item[1])))
 
 
+def _quantity_purchases(strategy, snapshot, rules):
+    """Translate the full configured futures delta into physical lots."""
+    result = []
+    for uid, target in strategy.target.quantities.items():
+        gap = _quantity_gap(target, snapshot.quantities.get(uid, ZERO))
+        if not gap:
+            continue
+        rule = rules.get(uid)
+        if rule is None or rule.instrument_type != InstrumentType.FUTURE:
+            raise ValueError('explicit purchases require confirmed futures metadata')
+        if not (rule.api_trade_available and rule.bestprice_order_available and rule.buy_available):
+            continue
+        lots = allocate_floor(gap, Decimal(rule.lot))
+        if Decimal(lots * rule.lot) != gap:
+            raise ValueError('explicit purchase target must be a whole number of lots')
+        intent = OrderIntent(uid, 'BUY', lots, rule.lot, {strategy.path: gap}, True)
+        validate_intent(intent)
+        result.append(intent)
+    return tuple(result)
+
+
 def calculate_purchase_intents(strategy: StrategyPlan, snapshot: ExecutionSnapshot,
                                ownership: dict[tuple[int, ...], dict[str, Decimal]],
                                marks: dict[str, Decimal], rules: dict[str, TradeRules],
                                money: dict[tuple[int, ...], Decimal]) -> tuple[OrderIntent, ...]:
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     """Rank by absolute reduction and UID using the caller's spendable RUB snapshot."""
+    if strategy.explicit_quantities:
+        return _quantity_purchases(strategy, snapshot, rules)
     ownership = {path: dict(values) for path, values in ownership.items()}
     money = dict(money)
     quantities = dict(snapshot.quantities)

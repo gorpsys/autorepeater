@@ -8,6 +8,7 @@ from autorepeater.composite_strategy import (
     COMPOSITE_DIAGNOSTICS, CompositeStrategy, prepare_composite_source,
 )
 from autorepeater.index_strategy import INDEX_DIAGNOSTICS, IndexStrategy, prepare_index_source
+from autorepeater.neo_strategy import NeoStrategy, prepare_neo_source
 from autorepeater.strategy_contract import AlgorithmDefinition, PreparedStrategy
 from autorepeater.strategy_contract import UnsupportedSourceError
 from autorepeater.strategy_contract import create_strategy as create_prepared_strategy
@@ -69,3 +70,4 @@ register_algorithm('INDEX', AlgorithmDefinition(
     prepare_index_source, IndexStrategy, diagnostics=INDEX_DIAGNOSTICS))
 register_algorithm('COMPOSITE', AlgorithmDefinition(
     prepare_composite_source, CompositeStrategy, diagnostics=COMPOSITE_DIAGNOSTICS))
+register_algorithm('NEO', AlgorithmDefinition(prepare_neo_source, NeoStrategy))

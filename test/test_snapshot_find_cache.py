@@ -197,7 +197,7 @@ def test_failed_or_empty_search_does_not_cache_success(client, failure):
     data = TInvestStrategyData(client)
     data.begin_snapshot()
     if failure == 'empty':
-        assert data.find_instruments('GOLD') == []
+        assert not data.find_instruments('GOLD')
     else:
         with pytest.raises(DataAccessError if failure == 'transport' else AttributeError):
             data.find_instruments('GOLD')

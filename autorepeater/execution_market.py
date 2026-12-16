@@ -14,9 +14,10 @@ from autorepeater.cash_pools import (
 )
 from autorepeater.diagnostic_facts import consume_steps
 from autorepeater.execution import (
-    ExecutionOutcome, _PassReceipts, _buy_snapshot_blocker, _finished_outcome, _fresh,
+    ExecutionOutcome, ExecutionState, _PassReceipts, _buy_snapshot_blocker,
+    _finished_outcome, _fresh,
     _log_restricted_sales, _positions_match, _record_confirmed_receipts, _sale_currencies,
-    _sale_proceeds, _submit, ready_with_diagnostics,
+    _sale_proceeds, _submit, execute_quantity_order, ready_with_diagnostics,
 )
 from autorepeater.execution_data import ExecutionData
 from autorepeater.fx import FxSnapshot, select_direct_pair, validate_pair_uids
@@ -26,10 +27,15 @@ from autorepeater.logging_config import logger
 from autorepeater.market_diagnostics import safe_symbol
 from autorepeater.money import format_decimal
 from autorepeater.order_intent import OrderIntent, validate_intent
-from autorepeater.order_plan import OrderPlan, sale_preview_steps, validate_rules
+from autorepeater.order_plan import (
+    OrderPlan, build_order_plan, monetary_rule_uids, sale_preview_steps,
+    validate_monetary_order_plan, validate_rules,
+)
 from autorepeater.purchase_plan import funding_candidates
 from autorepeater.strategy_allocation import proportional_split
+from autorepeater.strategy_data import InstrumentType
 from autorepeater.strategy_plan import ZERO, difference, exact_product, exact_sum, validate_plan
+from autorepeater.submission_guard import guard_submission
 from autorepeater.valuation import SecurityData, Valuation
 
 SETTLEMENT_TIMEOUT = 30
@@ -161,25 +167,65 @@ class ExecutionMarket:
                 return False
         return True
 
+    # pylint: disable-next=too-many-arguments
     def execute(self, account_id: str, plan: OrderPlan, data: ExecutionData, executor,
-                value: Valuation) -> ExecutionOutcome:
+                value: Valuation | None = None, *,
+                before_submit: Callable[[], None] | None = None,
+                dry_run: bool = False) -> ExecutionOutcome:
         """Preflight the whole tree, then stop on uncertainty without resubmission/rollback."""
+        if plan.strategy.explicit_quantities:
+            return _execute_explicit_order(account_id, plan, executor, before_submit, dry_run)
         with _record_confirmed_receipts() as pass_receipts:
-            if plan.funding is None:
+            if plan.funding is None or value is None:
                 raise ValueError('native execution requires a funding plan')
             validate_plan(plan.strategy)
             for intent in (*plan.sells, *plan.buys, *plan.funding.demands,
                            *(purchase.intent for purchase in plan.funding.purchases)):
                 validate_intent(intent)
+            validate_monetary_order_plan(plan)
             if not ready_with_diagnostics(plan.snapshot):
                 return ExecutionOutcome.stopped('before_sales', 'snapshot_not_ready')
             currencies = _sale_currencies(plan)
             if not plan.sells and not plan.funding.demands:
                 # Valuation freshness remains independent of trading availability.
-                self._fresh_inputs(account_id, value, sorted(plan.rules), trading=False)
+                self._fresh_inputs(account_id, value, monetary_rule_uids(plan), trading=False)
                 return _finished_outcome(plan, plan.ownership, plan.rules, (), native=True)
             return _ExecutionPass(
                 self, account_id, plan, data, executor, value, pass_receipts).run(currencies)
+
+
+def _execute_explicit_order(account_id, plan, executor, before_submit, dry_run):
+    """Validate the prepared plan and submit its single physical intent without FX or cash."""
+    if plan.funding is not None:
+        raise ValueError('explicit quantity plans do not use monetary funding')
+    expected = build_order_plan(
+        plan.strategy, plan.snapshot, plan.ownership, plan.marks, plan.rules)
+    if not ready_with_diagnostics(plan.snapshot, stage='submission'):
+        return ExecutionOutcome.stopped('submission', 'snapshot_not_ready')
+    if expected.sells != plan.sells or expected.buys != plan.buys:
+        raise ValueError('explicit order intents must match the validated quantity plan')
+    intents = (*plan.sells, *plan.buys)
+    if not intents:
+        return ExecutionOutcome(ExecutionState.NOOP, 'planning', 'no_orders')
+    intent, = intents
+    if before_submit is None:
+        raise ValueError('explicit quantity orders require a submission guard')
+    before_submit()
+    logger.info('Explicit order: uid=%s side=%s lots=%s reason=%s debug=%s',
+                intent.uid, intent.side, intent.lots, plan.strategy.decision.reason, dry_run)
+    if dry_run:
+        return ExecutionOutcome(ExecutionState.NOOP, 'planning', 'no_execution')
+    with guard_submission(before_submit):
+        result = execute_quantity_order(account_id, intent, executor)
+    for receipt in result.receipts:
+        if plan.rules[intent.uid].instrument_type == InstrumentType.FUTURE:
+            fee = confirmed_order_commission(receipt)
+            if fee is not None:
+                logger.info('Confirmed futures commission: uid=%s currency=%s amount=%s',
+                            safe_symbol(receipt.uid), fee.currency, format_decimal(fee.amount))
+        else:
+            reporting.print_order_money(receipt)
+    return result
 
 
 @dataclass
@@ -195,7 +241,7 @@ class _ExecutionPass:  # pylint: disable=too-many-instance-attributes
     terminal_reason: str = field(init=False, default='preflight_or_sales_rejected')
 
     def __post_init__(self):
-        self.uids = sorted(self.plan.rules)
+        self.uids = monetary_rule_uids(self.plan)
         self.ledger = _Ledger(self.plan.funding.cash, {
             path: dict(values) for path, values in self.plan.ownership.items()}, {})
         self.snapshot, self.own = self.plan.snapshot, self.plan.rules

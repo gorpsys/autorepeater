@@ -20,7 +20,9 @@ from autorepeater.execution_data import (
 from autorepeater.market_diagnostics import safe_symbol
 from autorepeater.money import format_decimal, format_decimal_map
 from autorepeater.order_intent import OrderIntent, validate_intent
-from autorepeater.order_plan import OrderPlan, snapshot_deferral, validate_rules
+from autorepeater.order_plan import (
+    OrderPlan, monetary_rule_uids, snapshot_deferral, validate_monetary_order_plan, validate_rules,
+)
 from autorepeater.purchase_plan import has_buy_delta, purchase_intent_steps
 from autorepeater.strategy_plan import (
     ZERO, difference, exact_product, exact_sum, validate_map, validate_plan,
@@ -34,10 +36,16 @@ SETTLEMENT_RETRY_INTERVAL = 2
 class OrderExecutionError(Exception):
     """Stop this pass; a submitted order may still execute later."""
 
-    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+    def __init__(self, message: str, *, request_id: str | None = None,
+                 rejection_reason: str | None = None) -> None:
         super().__init__(message)
         self.request_id = request_id
+        self.rejection_reason = rejection_reason
         self.confirmed_receipts: tuple[ExecutionReceipt, ...] | None = None
+
+
+class OrderNotSubmittedError(OrderExecutionError):
+    """A local failure prevented the order RPC from starting."""
 
 
 @dataclass(frozen=True)
@@ -51,6 +59,7 @@ class ExecutionReceipt:  # pylint: disable=too-many-instance-attributes
     lots_executed: int
     cash: dict[str, Decimal]
     amounts: OrderAmounts | None = field(default=None, compare=False)
+    rejection_reason: str | None = field(default=None, compare=False)
 
 
 def confirmed_receipts_from_error(error: BaseException) -> tuple[ExecutionReceipt, ...] | None:
@@ -104,13 +113,15 @@ class ExecutionOutcome:
     stage: str
     reason: str
     receipts: tuple[ExecutionReceipt, ...] = ()
+    rejection_reason: str | None = field(default=None, compare=False)
 
     @classmethod
     def stopped(cls, stage: str, reason: str,
-                receipts: Sequence[ExecutionReceipt] = ()) -> 'ExecutionOutcome':
+                receipts: Sequence[ExecutionReceipt] = (), *,
+                rejection_reason: str | None = None) -> 'ExecutionOutcome':
         """A guard stops an empty pass or one that already had confirmed effects."""
         state = ExecutionState.PARTIAL if receipts else ExecutionState.DEFERRED
-        return cls(state, stage, reason, tuple(receipts))
+        return cls(state, stage, reason, tuple(receipts), rejection_reason)
 
 
 class OrderExecutor(Protocol):  # pylint: disable=too-few-public-methods
@@ -123,16 +134,55 @@ class OrderExecutor(Protocol):  # pylint: disable=too-few-public-methods
         """Read an already submitted order; never submits or cancels it."""
 
 
-def _receipt_matches(receipt: object, intent: OrderIntent) -> bool:
+def _receipt_matches(receipt: object, intent: OrderIntent, *, require_id: bool = True) -> bool:
     return (isinstance(receipt, ExecutionReceipt) and receipt.uid == intent.uid
             and receipt.side == intent.side and isinstance(receipt.order_id, str)
-            and bool(receipt.order_id)
+            and (not require_id or bool(receipt.order_id.strip()))
             and isinstance(receipt.lots_requested, int)
             and not isinstance(receipt.lots_requested, bool)
             and receipt.lots_requested == intent.lots
             and isinstance(receipt.lots_executed, int)
             and not isinstance(receipt.lots_executed, bool)
             and 0 <= receipt.lots_executed <= receipt.lots_requested)
+
+
+def _quantity_receipt_matches(receipt: object, intent: OrderIntent) -> bool:
+    if not isinstance(receipt, ExecutionReceipt) or not isinstance(receipt.status, str):
+        return False
+    if not _receipt_matches(receipt, intent, require_id=receipt.status != 'REJECTED'):
+        return False
+    executed, requested = receipt.lots_executed, receipt.lots_requested
+    return {
+        'NEW': executed == 0,
+        'REJECTED': executed == 0,
+        'PARTIALLYFILL': 0 < executed < requested,
+        'CANCELLED': executed < requested,
+        'FILL': executed == requested,
+    }.get(receipt.status, False)
+
+
+def execute_quantity_order(account_id: str, intent: OrderIntent,
+                           executor: OrderExecutor) -> ExecutionOutcome:
+    """Submit once and classify the confirmed quantity independently of cash fields."""
+    stage = 'submission'
+    try:
+        receipt = executor.submit_order(account_id, intent)
+    except (OrderExecutionError, TimeoutError) as error:
+        reason = ('submission_not_started' if isinstance(error, OrderNotSubmittedError)
+                  else 'submission_uncertain')
+        broker_reason = error.rejection_reason if isinstance(error, OrderExecutionError) else None
+        return ExecutionOutcome.stopped(stage, reason, rejection_reason=broker_reason)
+    if not _quantity_receipt_matches(receipt, intent):
+        return ExecutionOutcome.stopped(stage, 'submission_uncertain')
+    executions = (receipt,) if receipt.lots_executed else ()
+    if receipt.status in ('NEW', 'PARTIALLYFILL'):
+        return ExecutionOutcome.stopped(stage, 'active_order', executions)
+    if receipt.status == 'REJECTED':
+        return ExecutionOutcome.stopped(stage, 'order_rejected',
+                                        rejection_reason=receipt.rejection_reason)
+    if not executions:
+        return ExecutionOutcome(ExecutionState.NOOP, stage, 'terminal_zero')
+    return ExecutionOutcome(ExecutionState.FINISHED, stage, 'filled', executions)
 
 
 def _wait_for_order(account_id: str, intent: OrderIntent, executor: OrderExecutor,
@@ -359,6 +409,7 @@ def _execute_plan(account_id: str, plan: OrderPlan, data: ExecutionData,
     validate_plan(plan.strategy)
     for intent in (*plan.sells, *plan.buys):
         validate_intent(intent)
+    validate_monetary_order_plan(plan)
     if not ready_with_diagnostics(plan.snapshot, stage='before_sales'):
         outcome = ExecutionOutcome.stopped('before_sales', 'snapshot_not_ready')
         return _execution_result(plan, outcome)
@@ -369,7 +420,7 @@ def _execute_plan(account_id: str, plan: OrderPlan, data: ExecutionData,
         receipts.append(_submit(account_id, intent, executor, pass_receipts=pass_receipts))
         for path, quantity in intent.pieces.items():
             ownership[path][intent.uid] = difference(ownership[path][intent.uid], quantity)
-    uids = sorted(set(plan.rules) | set(plan.strategy.target.quantities))
+    uids = sorted(set(monetary_rule_uids(plan)) | set(plan.strategy.target.quantities))
     snapshot, rules = ((plan.snapshot, plan.rules) if not plan.sells
                        else _wait_for_settlement(account_id, data, uids, ownership, 'after_sales'))
     reason = _buy_snapshot_blocker(snapshot, ownership)

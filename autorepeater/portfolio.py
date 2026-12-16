@@ -11,7 +11,7 @@ class TargetPortfolio:
     empty_reason: str | None = None
 
 
-def validate_target(target: TargetPortfolio) -> None:
+def validate_target(target: TargetPortfolio, *, require_prices: bool = True) -> None:
     """Validate target maps, quantities, and per-unit estimates without coercion."""
     if not isinstance(target.quantities, dict):
         raise ValueError('target quantities must be a dict')
@@ -27,6 +27,11 @@ def validate_target(target: TargetPortfolio) -> None:
             raise ValueError(f'invalid target quantity UID: {uid}')
         if not isinstance(quantity, Decimal) or not quantity.is_finite():
             raise ValueError(f'invalid target quantity for UID: {uid}')
-        price = target.prices.get(uid)
+        _validate_price(target.prices, uid, require_prices)
+
+
+def _validate_price(prices, uid, required):
+    if required or uid in prices:
+        price = prices.get(uid)
         if not isinstance(price, Decimal) or not price.is_finite():
             raise ValueError(f'invalid target price for UID: {uid}')

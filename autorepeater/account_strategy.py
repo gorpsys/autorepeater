@@ -63,6 +63,8 @@ class AccountStrategy:
         quantities = {}
         prices = {}
         for uid, position in positions.items():
+            if position.instrument_type == InstrumentType.FUTURE:
+                continue
             quantities[uid] = ratio * position.quantity
             prices[uid] = position.mark
         return TargetPortfolio(quantities, prices)
@@ -101,10 +103,12 @@ class AccountStrategy:
         securities = tuple(position for position in positions.values()
                            if position.instrument_type != InstrumentType.CURRENCY)
         validate_positions(securities)
-        values = {position.uid: _position_value(position) for position in securities}
+        monetary = tuple(position for position in securities
+                         if position.instrument_type != InstrumentType.FUTURE)
+        values = {position.uid: _position_value(position) for position in monetary}
         if sum(values.values(), Decimal(0)) != total:
             raise ValueError('account profile snapshot: source total mismatch')
-        prices = {position.uid: position.mark for position in securities}
+        prices = {position.uid: position.mark for position in monetary}
         return normalize_profile(values, prices, self.config.reserve)
 
     def should_rebalance(self, event: PositionEvent, dst_account_id: str) -> bool:
@@ -121,8 +125,12 @@ def _load_snapshot_steps(strategy: AccountStrategy, data: StrategyData
         positions = {}
         for position in portfolio.positions:
             yield AccountSourcePosition(position)
-            if position.instrument_type != InstrumentType.CURRENCY:
-                positions[position.uid] = position
+            if position.instrument_type == InstrumentType.CURRENCY:
+                continue
+            positions[position.uid] = position
+            if position.instrument_type == InstrumentType.FUTURE:
+                finite_decimal(position.quantity, 'futures source holding')
+            else:
                 total += _position_value(position)
         yield AccountSourceTotal(total)
         return positions, total

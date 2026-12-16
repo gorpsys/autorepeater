@@ -15,14 +15,19 @@ from t_tech.invest import (
 from t_tech.invest.services import OrdersService
 
 from autorepeater import execution as execution_module
-from autorepeater.execution import ExecutionReceipt, OrderExecutionError, execute_plan
+from autorepeater.cash_facts import MoneyAmount, confirmed_order_commission, order_cash_bound
+from autorepeater.execution import (
+    ExecutionReceipt, OrderExecutionError, OrderNotSubmittedError, execute_plan,
+)
 from autorepeater.execution_data import ExecutionData, ExecutionSnapshot, TradeRules
+from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
 from autorepeater.order_execution import TInvestOrderExecutor
 from autorepeater.order_intent import OrderIntent
 from autorepeater.order_plan import build_order_plan
 from autorepeater.portfolio import TargetPortfolio
 from autorepeater.strategy_data import PortfolioSnapshot
 from autorepeater.strategy_plan import StrategyDecision, StrategyPlan, TradeMode
+from autorepeater.submission_guard import SubmissionGuardError, guard_submission
 
 
 BUY = OrderDirection.ORDER_DIRECTION_BUY
@@ -30,6 +35,8 @@ SELL = OrderDirection.ORDER_DIRECTION_SELL
 FILL = OrderExecutionReportStatus.EXECUTION_REPORT_STATUS_FILL
 NEW = OrderExecutionReportStatus.EXECUTION_REPORT_STATUS_NEW
 PARTIAL = OrderExecutionReportStatus.EXECUTION_REPORT_STATUS_PARTIALLYFILL
+REJECTED = OrderExecutionReportStatus.EXECUTION_REPORT_STATUS_REJECTED
+CANCELLED = OrderExecutionReportStatus.EXECUTION_REPORT_STATUS_CANCELLED
 STATUSES = [
     (FILL, 'FILL', 2), (NEW, 'NEW', 0), (PARTIAL, 'PARTIALLYFILL', 1),
     (OrderExecutionReportStatus.EXECUTION_REPORT_STATUS_REJECTED, 'REJECTED', 0),
@@ -40,6 +47,7 @@ MISSING = object()
 FIELDS = ('instrument_uid', 'direction', 'execution_report_status', 'order_id',
           'lots_requested', 'lots_executed')
 SECRET = 'malformed-private-value'
+EXPLICIT_ID = '00000000-0000-0000-0000-00000000000a'
 BAD_FIELDS = [
     *[(field, value, 'invalid order identity')
       for field in ('instrument_uid', 'order_id')
@@ -92,6 +100,14 @@ def sdk_executor():
     factory = Mock(return_value='request-id')
     executor = TInvestOrderExecutor(SimpleNamespace(orders=orders), order_id_factory=factory)
     return executor, orders, factory
+
+
+def explicit_submission():
+    """Use a canonical client ID for the explicit SDK submission path."""
+    executor, orders, factory = sdk_executor()
+    factory.return_value = EXPLICIT_ID
+    intent = OrderIntent('expected-uid', 'SELL', 2, 1, {(): Decimal(2)}, True)
+    return executor, orders, factory, intent
 
 
 def invoke(executor, method, side='SELL'):
@@ -197,6 +213,148 @@ def test_unknown_submission_keeps_request_context_without_retry(code, monkeypatc
     assert orders.mock_calls == [expected_call('submit_order')]
     assert factory.mock_calls == [call()]
     sleeper.assert_not_called()
+
+
+@pytest.mark.parametrize('code', [StatusCode.RESOURCE_EXHAUSTED, StatusCode.INVALID_ARGUMENT])
+def test_explicit_rpc_failure_never_resubmits(code):
+    """The broker may have accepted the order even when the RPC raises an error."""
+    executor, orders, _, intent = explicit_submission()
+    orders.post_order.side_effect = RequestError(code, '', {})
+    with pytest.raises(OrderExecutionError, match='order submission failed') as raised:
+        executor.submit_order('dst', intent)
+    assert not isinstance(raised.value, OrderNotSubmittedError)
+    orders.post_order.assert_called_once()
+
+
+def test_sandbox_balance_code_does_not_change_uncertain_outcome():
+    """Keep the documented cause without treating a transport error as a no-order receipt."""
+    executor, orders, _, intent = explicit_submission()
+    orders.post_order.side_effect = RequestError(StatusCode.INVALID_ARGUMENT, '30034', None)
+    result = execution_module.execute_quantity_order('dst', intent, executor)
+    assert result.reason == 'submission_uncertain'
+    assert result.rejection_reason == 'insufficient_collateral'
+    assert not result.receipts
+    orders.post_order.assert_called_once()
+
+
+@pytest.mark.parametrize('method', ['/orders/PostOrder', '/sandbox/PostSandboxOrder'])
+def test_transport_guard_blocks_after_sdk_preparation(method):
+    """The final guard error bypasses uncertain-RPC classification before any network call."""
+    executor, orders, _, intent = explicit_submission()
+    broker = Mock()
+    details = SimpleNamespace(method=method, timeout=None)
+    orders.post_order.side_effect = lambda **_request: (
+        UnaryDeadlineInterceptor().intercept_unary_unary(broker, details, object()))
+    guard_failure = SubmissionGuardError('expired during SDK preparation')
+    guard = Mock(side_effect=[None, guard_failure])
+    with guard_submission(guard), pytest.raises(SubmissionGuardError) as raised:
+        execution_module.execute_quantity_order('dst', intent, executor)
+    assert raised.value is guard_failure
+    assert guard.call_count == 2
+    orders.post_order.assert_called_once()
+    broker.assert_not_called()
+
+
+@pytest.mark.parametrize('returned', ['', EXPLICIT_ID, 'other-request'])
+def test_explicit_rejection_may_omit_broker_id_but_correlates_client_id(returned):
+    """A zero-fill matched rejection can confirm that no order was accepted."""
+    executor, orders, _, intent = explicit_submission()
+    orders.post_order.return_value = sdk_response(
+        'submit_order', order_id='', order_request_id=returned, lots_executed=0,
+        execution_report_status=OrderExecutionReportStatus.EXECUTION_REPORT_STATUS_REJECTED)
+    if returned == 'other-request':
+        with pytest.raises(OrderExecutionError, match='invalid client order ID'):
+            executor.submit_order('dst', intent)
+    else:
+        assert executor.submit_order('dst', intent).status == 'REJECTED'
+
+
+def test_explicit_local_request_factory_failure_is_definite_before_rpc():
+    """A local error cannot put a live order on the account."""
+    executor, orders, factory = sdk_executor()
+    factory.side_effect = RuntimeError('local construction failure')
+    intent = OrderIntent('expected-uid', 'SELL', 2, 1, {(): Decimal(2)}, True)
+    with pytest.raises(OrderNotSubmittedError):
+        executor.submit_order('dst', intent)
+    orders.post_order.assert_not_called()
+
+
+@pytest.mark.parametrize('request_id', ['invalid', '', EXPLICIT_ID.upper()])
+def test_explicit_invalid_client_id_is_definite_before_rpc(request_id):
+    """Reject invalid ID forms before calling the SDK and its own validation."""
+    executor, orders, factory, intent = explicit_submission()
+    factory.return_value = request_id
+    with pytest.raises(OrderNotSubmittedError):
+        executor.submit_order('dst', intent)
+    orders.post_order.assert_not_called()
+
+
+def test_final_guard_runs_after_local_preparation_and_stays_scoped():
+    """A barrier reached after generating the client ID still prevents any SDK call."""
+    executor, orders, factory, intent = explicit_submission()
+    failure = TimeoutError('send reserve expired')
+
+    def expired_after_preparing():
+        factory.assert_called_once()
+        orders.post_order.assert_not_called()
+        raise failure
+
+    with guard_submission(expired_after_preparing), pytest.raises(TimeoutError) as raised:
+        executor.submit_order('dst', intent)
+    assert raised.value is failure
+    orders.post_order.assert_not_called()
+    orders.post_order.return_value = sdk_response('submit_order', order_request_id=EXPLICIT_ID)
+    assert executor.submit_order('dst', intent).status == 'FILL'
+    orders.post_order.assert_called_once()
+
+
+@pytest.mark.parametrize('status,executed', [(FILL, 2), (PARTIAL, 1), (CANCELLED, 1),
+                                             (CANCELLED, 0)])
+@pytest.mark.parametrize('total', [None, MoneyValue('rub', -5, 0), MoneyValue('rub', 5, 0)])
+def test_explicit_commission_is_independent_of_the_reported_total(status, executed, total):
+    """A commission on a confirmed execution survives a missing or invalid order total."""
+    executor, orders, _, intent = explicit_submission()
+    orders.post_order.return_value = sdk_response(
+        'submit_order', execution_report_status=status, lots_executed=executed,
+        total_order_amount=total, executed_commission=MoneyValue('rub', 0, 250000000),
+        order_request_id=EXPLICIT_ID)
+    receipt = executor.submit_order('dst', intent)
+    fee = MoneyAmount('rub', Decimal('0.25'))
+    assert confirmed_order_commission(receipt) == (fee if executed else None)
+    bound = order_cash_bound(receipt, receipt.amounts)
+    assert (bound.amount if bound else None) == (
+        MoneyAmount('rub', Decimal('4.75'))
+        if status == FILL and total is not None and total.units > 0 else None)
+
+
+def test_explicit_total_survives_unavailable_commission():
+    """Preserve a confirmed order's nominal without inventing its fee or cash."""
+    executor, orders, _, intent = explicit_submission()
+    orders.post_order.return_value = sdk_response(
+        'submit_order', total_order_amount=MoneyValue('rub', 397, 9658700),
+        executed_commission=None, order_request_id=EXPLICIT_ID)
+    receipt = executor.submit_order('dst', intent)
+    assert receipt.amounts is not None
+    assert receipt.amounts.total == MoneyAmount('rub', Decimal('397.009658700'))
+    assert confirmed_order_commission(receipt) is None
+    assert order_cash_bound(receipt, receipt.amounts) is None
+    assert not receipt.cash
+
+
+@pytest.mark.parametrize('status,message,reason', [
+    (REJECTED, '30034: not enough balance', 'insufficient_collateral'),
+    (REJECTED, 'not enough assets for a margin trade', 'insufficient_collateral'),
+    (REJECTED, 'some balance warning', None),
+    (REJECTED, None, None),
+    (NEW, 'not enough balance', None),
+])
+def test_only_known_collateral_rejection_has_a_safe_reason(status, message, reason):
+    """The rejection reason is typed and does not carry arbitrary broker diagnostics."""
+    executor, orders, _, intent = explicit_submission()
+    orders.post_order.return_value = sdk_response(
+        'submit_order', execution_report_status=status, lots_executed=0, message=message,
+        order_request_id=EXPLICIT_ID)
+    assert executor.submit_order('dst', intent).rejection_reason == reason
 
 
 @pytest.mark.parametrize('method', METHODS)

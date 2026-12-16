@@ -1,8 +1,10 @@
 """Neutral financial models and validation, independent from the working engine."""
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, localcontext
 from enum import StrEnum
+from typing import Literal
 
 from autorepeater.portfolio import TargetPortfolio, validate_target
 from autorepeater.strategy_data import InstrumentType, PortfolioEntry
@@ -23,6 +25,50 @@ class AllocationProfile:
     exposures: dict[str, Decimal]
     prices: dict[str, Decimal]
     reserve_fraction: Decimal
+    explicit_quantities: bool = False
+
+
+@dataclass(frozen=True)
+class PositionWindow:
+    """One positional side and its calendar admission interval."""
+
+    side: Literal['BUY', 'SELL']
+    opens: datetime
+    closes: datetime
+    include_open: bool
+    include_close: bool
+
+    def allows(self, now: datetime) -> bool:
+        """Apply the exact boundaries selected by the strategy."""
+        return (now > self.opens or self.include_open and now == self.opens) and (
+            now < self.closes or self.include_close and now == self.closes)
+
+
+@dataclass(frozen=True)
+class CoverageCandidate:  # pylint: disable=too-many-instance-attributes
+    """Confirmed depth, capacity and one-lot commission basis for a cash sale."""
+
+    uid: str
+    lot_size: int
+    bids: tuple[tuple[Decimal, int], ...]
+    accrued: Decimal
+    q_max: int
+    gross_max: Decimal
+    fee_base: Decimal
+    fee: Decimal
+
+
+@dataclass(frozen=True)
+class QuantityFacts:
+    """Fresh facts for either position or RUB-deficit planning."""
+
+    now: datetime
+    position: bool
+    rub: Decimal | None = None
+    position_allowed: bool = True
+    coverage: tuple[CoverageCandidate, ...] = ()
+    coverage_temporary: bool = False
+    position_window: PositionWindow | None = None
 
 
 @dataclass(frozen=True)
@@ -34,6 +80,7 @@ class StrategyContext:
     budget_reduction_requires_rebalance: bool
     positions: tuple[PortfolioEntry, ...]
     marks: dict[str, Decimal]
+    quantity_facts: QuantityFacts | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +104,8 @@ class StrategyPlan:  # pylint: disable=too-many-instance-attributes
     children: tuple['StrategyPlan', ...]
     unassigned: dict[str, Decimal]
     positions: tuple[PortfolioEntry, ...] = ()
+    explicit_quantities: bool = False
+    position_window: PositionWindow | None = None
 
 
 def nodes(plan: StrategyPlan) -> Iterator[StrategyPlan]:
@@ -139,6 +188,8 @@ def validate_profile(profile: object) -> None:
     """DTOs may have zero invested fraction; capital recovery checks positivity."""
     if not isinstance(profile, AllocationProfile):
         raise ValueError('profile: expected AllocationProfile')
+    if not isinstance(profile.explicit_quantities, bool):
+        raise ValueError('profile explicit_quantities: expected bool')
     validate_map(profile.exposures, 'exposures')
     validate_map(profile.prices, 'prices')
     for uid, exposure in profile.exposures.items():
@@ -152,7 +203,8 @@ def validate_profile(profile: object) -> None:
         raise ValueError('profile sum(exposures) + reserve_fraction must not exceed 1')
 
 
-def validate_positions(positions: object, marks: dict[str, Decimal] | None = None) -> None:
+def validate_positions(positions: object, marks: dict[str, Decimal] | None = None, *,
+                       valued: bool = True) -> None:
     """Only long securities, consistently valued by one shared mark per UID."""
     if not isinstance(positions, tuple):
         raise ValueError('positions: expected a tuple')
@@ -166,9 +218,11 @@ def validate_positions(positions: object, marks: dict[str, Decimal] | None = Non
             raise ValueError(f'positions: invalid or duplicate UID {entry.uid}')
         seen.add(entry.uid)
         if (not isinstance(entry.instrument_type, InstrumentType)
-                or entry.instrument_type == InstrumentType.CURRENCY):
+                or valued and entry.instrument_type == InstrumentType.CURRENCY):
             raise ValueError(f'positions[{entry.uid}]: expected a security type')
         finite_decimal(entry.quantity, f'positions[{entry.uid}].quantity')
+        if not valued or entry.instrument_type == InstrumentType.FUTURE:
+            continue
         finite_decimal(entry.current_price, f'positions[{entry.uid}].current_price',
                        positive=entry.quantity > 0)
         finite_decimal(entry.mark, f'positions[{entry.uid}].mark', positive=entry.quantity > 0)
@@ -182,13 +236,16 @@ def validate_context(context: object) -> None:
     if not isinstance(context, StrategyContext):
         raise ValueError('context: expected StrategyContext')
     validate_path(context.path)
-    finite_decimal(context.budget, 'budget', positive=True)
+    explicit = context.quantity_facts is not None
+    if explicit and not isinstance(context.quantity_facts, QuantityFacts):
+        raise ValueError('context quantity_facts: expected QuantityFacts')
+    finite_decimal(context.budget, 'budget', positive=not explicit)
     finite_decimal(context.previous_budget, 'previous_budget')
     if not isinstance(context.budget_reduction_requires_rebalance, bool):
         raise ValueError('budget_reduction_requires_rebalance: expected bool')
     if context.budget_reduction_requires_rebalance and context.budget >= context.previous_budget:
         raise ValueError('budget_reduction_requires_rebalance requires budget < previous_budget')
-    validate_positions(context.positions, context.marks)
+    validate_positions(context.positions, context.marks, valued=not explicit)
 
 
 def validate_decision(decision: object) -> None:
@@ -209,11 +266,15 @@ def validate_decision(decision: object) -> None:
             finite_decimal(value, f'decision {field}')
 
 
-def _validate_main_target(target: object) -> None:
+def _validate_main_target(target: object, *, explicit: bool) -> None:
     if not isinstance(target, TargetPortfolio):
         raise ValueError('plan target: expected TargetPortfolio')
-    validate_target(target)
+    validate_target(target, require_prices=not explicit)
     validate_map(target.quantities, 'plan target quantities')
+    if explicit:
+        if len(target.quantities) > 1:
+            raise ValueError('explicit quantity plan must target at most one instrument')
+        return
     if not any(quantity > 0 for quantity in target.quantities.values()):
         raise ValueError('plan target must contain a positive quantity')
     for uid, quantity in target.quantities.items():
@@ -224,6 +285,8 @@ def _validate_main_target(target: object) -> None:
 def _validate_plan_context(plan: StrategyPlan, context: StrategyContext) -> None:
     """Check the occurrence, assigned budget and mandatory reduction decision together."""
     validate_context(context)
+    if plan.explicit_quantities != (context.quantity_facts is not None):
+        raise ValueError('plan quantity mode must match the allocation profile')
     if plan.path != context.path or plan.budget != context.budget:
         raise ValueError('plan path/budget must match context')
     if plan.positions != context.positions:
@@ -233,21 +296,33 @@ def _validate_plan_context(plan: StrategyPlan, context: StrategyContext) -> None
         raise ValueError('budget reduction requires REBALANCE')
 
 
+def _validate_plan_mode(plan: StrategyPlan) -> None:
+    if not isinstance(plan.explicit_quantities, bool):
+        raise ValueError('plan explicit_quantities: expected bool')
+    if plan.explicit_quantities and (plan.path or plan.children):
+        raise ValueError('explicit quantity plans require a root without children')
+    if (plan.position_window is not None
+            and (not plan.explicit_quantities
+                 or not isinstance(plan.position_window, PositionWindow))):
+        raise ValueError('plan position window requires explicit quantities')
+
+
 def validate_plan(plan: object, context: StrategyContext | None = None) -> None:
     """Validate the entire future financial tree before any execution."""
     if not isinstance(plan, StrategyPlan):
         raise ValueError('plan: expected StrategyPlan')
     validate_path(plan.path)
-    finite_decimal(plan.budget, 'plan budget', positive=True)
+    _validate_plan_mode(plan)
+    finite_decimal(plan.budget, 'plan budget', positive=not plan.explicit_quantities)
     finite_decimal(plan.cash_floor, 'cash_floor')
     if plan.cash_floor > plan.budget:
         raise ValueError('cash_floor must not exceed budget')
     validate_decision(plan.decision)
     if context is not None:
         _validate_plan_context(plan, context)
-    _validate_main_target(plan.target)
+    _validate_main_target(plan.target, explicit=plan.explicit_quantities)
     validate_map(plan.unassigned, 'unassigned')
-    validate_positions(plan.positions)
+    validate_positions(plan.positions, valued=not plan.explicit_quantities)
     if not isinstance(plan.children, tuple):
         raise ValueError('plan children: expected an ordered tuple')
     for index, child in enumerate(plan.children):

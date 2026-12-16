@@ -17,10 +17,12 @@ from t_tech.invest.constants import INVEST_GRPC_API_SANDBOX
 from t_tech.invest.sandbox.client import SandboxClient
 from t_tech.invest.services import SandboxService, Services, UsersService
 
+from autorepeater.execution import ExecutionOutcome, OrderExecutionError
 from autorepeater.grpc_deadline import UnaryDeadlineInterceptor
 from scripts.sandbox_evidence import IdentifierEvidence, evidence_json
 
 Result = TypeVar('Result')
+_COLLATERAL_FAILURE = 'NEO sandbox setup: insufficient collateral after verified RUB deposit'
 
 
 class SandboxFailure(Exception):
@@ -56,6 +58,9 @@ def list_exception_facts(error: BaseException | None) -> list[dict[str, object]]
                 item['grpc_status'] = error.code.name
             if isinstance(error.details, str) and re.fullmatch('[0-9]{1,10}', error.details):
                 item['api_code'] = error.details
+        collateral = isinstance(error, OrderExecutionError) and (
+            error.rejection_reason == 'insufficient_collateral')
+        item.update({'rejection_reason': 'insufficient_collateral'} if collateral else {})
         facts.append(item)
         if isinstance(error, SandboxFailure):
             facts.extend(dict(fact) for fact in error.api_facts[:8 - len(facts)])
@@ -70,6 +75,26 @@ def safe_call(method: Callable[..., Result], **kwargs: object) -> Result:
     except Exception as error:
         raise SandboxFailure(f'sandbox API failed: {method.__name__}',
                              api_facts=list_exception_facts(error)) from None
+
+
+def safe_neo_sandbox_order(method: Callable[[], ExecutionOutcome | None], *,
+                           side: str) -> ExecutionOutcome | None:
+    """Report broker collateral evidence after the sandbox account deposit is confirmed."""
+    try:
+        outcome = safe_call(method)
+    except SandboxFailure as error:
+        if (side == 'BUY' and error.api_facts
+                and error.api_facts[0].get('rejection_reason') == 'insufficient_collateral'):
+            raise SandboxFailure(_COLLATERAL_FAILURE, api_facts=list(error.api_facts)) from None
+        raise
+    if (side == 'BUY' and isinstance(outcome, ExecutionOutcome)
+            and outcome.reason == 'submission_uncertain'
+            and outcome.rejection_reason == 'insufficient_collateral'):
+        raise SandboxFailure(_COLLATERAL_FAILURE, api_facts=[{
+            'type': 'ExecutionOutcome', 'reason': outcome.reason,
+            'rejection_reason': 'insufficient_collateral',
+        }])
+    return outcome
 
 
 def owned_name(name: str, namespace: str) -> bool:

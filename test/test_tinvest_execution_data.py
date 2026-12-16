@@ -14,7 +14,9 @@ from t_tech.invest import RequestError
 from t_tech.invest.logging import Metadata
 from t_tech.invest.services import MarketDataService, OperationsService, OrdersService
 
-from autorepeater import grpc_deadline, tinvest_execution_data, tinvest_fx_data, tinvest_requests
+from autorepeater import (
+    read_budget, tinvest_execution_data, tinvest_fx_data, tinvest_requests,
+)
 from autorepeater.execution_data import AccountReadiness, ExecutionDataError, TradeRules
 from autorepeater.strategy_data import (
     DataAccessError, InstrumentInfo, InstrumentType, PortfolioEntry,
@@ -193,7 +195,7 @@ def test_readiness_transport_cause_and_scope_cleanup(readiness_reads, operation)
     with pytest.raises(ExecutionDataError) as raised:
         adapter.get_readiness('account', timeout=1)
     assert raised.value.__cause__ is error
-    assert grpc_deadline.remaining_read_timeout() is None
+    assert read_budget.remaining_read_timeout() is None
     method.assert_called_once_with(account_id='account')
 
 
@@ -213,7 +215,7 @@ def test_readiness_deadline_between_reads(readiness_reads, monkeypatch, complete
     now = [0.0]
     methods = [client.operations.get_positions, client.orders.get_orders,
                client.operations.get_portfolio]
-    monkeypatch.setattr(grpc_deadline, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(read_budget, 'monotonic', lambda: now[0])
     if completed:
         method = methods[completed - 1]
         response = method.return_value
@@ -225,14 +227,14 @@ def test_readiness_deadline_between_reads(readiness_reads, monkeypatch, complete
         method.side_effect = finish
     else:
         ticks = iter((0.0, 1.0))
-        monkeypatch.setattr(grpc_deadline, 'monotonic', lambda: next(ticks))
+        monkeypatch.setattr(read_budget, 'monotonic', lambda: next(ticks))
     with pytest.raises(ExecutionDataError, match='^readiness read deadline expired$') as raised:
         adapter.get_readiness('account', timeout=1)
     assert isinstance(raised.value.__cause__, TimeoutError)
     assert str(raised.value.__cause__) == 'SDK read deadline expired'
     assert raised.value.__cause__.__cause__ is None
     assert [method.call_count for method in methods] == [int(i < completed) for i in range(3)]
-    assert grpc_deadline.remaining_read_timeout() is None
+    assert read_budget.remaining_read_timeout() is None
 
 
 def test_readiness_quota_uses_one_budget_and_preserves_last_cause(readiness_reads, monkeypatch):
@@ -244,7 +246,7 @@ def test_readiness_quota_uses_one_budget_and_preserves_last_cause(readiness_read
         waits.append(seconds)
         now[0] += seconds
 
-    monkeypatch.setattr(grpc_deadline, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(read_budget, 'monotonic', lambda: now[0])
     monkeypatch.setattr(tinvest_requests.time, 'sleep', sleep)
     first = RequestError(StatusCode.RESOURCE_EXHAUSTED, 'first', ())
     last = RequestError(StatusCode.RESOURCE_EXHAUSTED, 'last', ())
@@ -259,17 +261,17 @@ def test_readiness_quota_uses_one_budget_and_preserves_last_cause(readiness_read
     assert client.operations.get_positions.call_count == 2
     client.orders.get_orders.assert_called_once_with(account_id='account')
     client.operations.get_portfolio.assert_not_called()
-    assert grpc_deadline.remaining_read_timeout() is None
+    assert read_budget.remaining_read_timeout() is None
 
 
 def test_readiness_success_keeps_one_budget_for_all_reads(readiness_reads, monkeypatch):
     """Successful RPCs consume the same scope and every probe starts fresh."""
     client, _, adapter = readiness_reads
     now, remaining = [0.0], []
-    monkeypatch.setattr(grpc_deadline, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(read_budget, 'monotonic', lambda: now[0])
 
     def timed(response, **_kwargs):
-        remaining.append(grpc_deadline.remaining_read_timeout())
+        remaining.append(read_budget.remaining_read_timeout())
         now[0] += 1
         return response
 
@@ -280,7 +282,7 @@ def test_readiness_success_keeps_one_budget_for_all_reads(readiness_reads, monke
     assert adapter.get_readiness('account', timeout=4).ready
     assert adapter.get_readiness('account', timeout=4).ready
     assert remaining == [4, 3, 2, 4, 3, 2]
-    assert grpc_deadline.remaining_read_timeout() is None
+    assert read_budget.remaining_read_timeout() is None
 
 
 def test_budget_keeps_nano_per_position_and_duplicate_pieces(reads):

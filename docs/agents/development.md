@@ -89,9 +89,12 @@ Token fallback INVEST_TOKEN/t_token сохраняется и для пусто�
 Dst при отсутствии query-ключа: DST_ACCOUNT/DEFAULT_DST_ACCOUNT.
 Явный dst: непустая строка, не только пробелы; не преобразовывать ID.
 Пустой/null/нестроковый dst отвергать до SDK-клиента, без fallback.
-Event и queryStringParameters — JSON-объекты; event=None, отсутствие query
-и query=None означают отсутствие параметров. Timer messages/details.payload
-не являются query-параметрами; таймер сохраняет выбор из окружения/defaults.
+Event и queryStringParameters — JSON-объекты. event=None, отсутствие query
+и query=None означают отсутствие параметров. TimerMessage без query для
+COMPOSITE/BALANCED на 2141399550 добавляет следом NEO/btcusdperpa на 2193248994.
+При других настройках выполняется один выбранный проход. details.payload не задаёт параметры.
+Оба прохода готовятся до создания клиента и выполняются последовательно.
+Ответ содержит исход основного прохода, в журнал попадают оба исхода.
 
 ## Разработка и приёмка
 
