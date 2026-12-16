@@ -547,11 +547,9 @@ def test_cloud_requires_explicit_source(monkeypatch, query, algoritm):
 
 @pytest.mark.parametrize('event', [
     None, {}, {'queryStringParameters': None}, {'queryStringParameters': {}},
-    {'messages': None},
-    {'messages': [None, {'event_metadata': None}, {'event_metadata': {'event_type': 'other'}}]},
 ])
-def test_cloud_defaults_to_balanced(monkeypatch, event):
-    """An invocation without a timer message prepares the exact composition once."""
+def test_cloud_defaults_to_balanced_then_neo(monkeypatch, event):
+    """The default cloud passes are independent of the invocation envelope."""
     monkeypatch.setenv('INVEST_TOKEN', 'synthetic-token')
     with patch.object(serverless, 'Runner', autospec=True) as runner, \
             patch.object(serverless, 'configure_yc_logging'), \
@@ -561,7 +559,8 @@ def test_cloud_defaults_to_balanced(monkeypatch, event):
                          wraps=composite_config.read_composite_document) as composite_read:
         runner.return_value.run_sync.return_value = NOOP
         result = serverless.handler(event, None)
-    prepared = runner.call_args.kwargs['prepared_strategy']
+    first, second = runner.call_args_list
+    prepared = first.kwargs['prepared_strategy']
     strategy = strategies.create_strategy(prepared)
     assert strategy.source.name == 'BALANCED'
     assert [(item.algoritm, item.src, str(item.weight)) for item in strategy.source.components] == [
@@ -576,9 +575,11 @@ def test_cloud_defaults_to_balanced(monkeypatch, event):
     assert sorted(str(item.args[0]) for item in read.call_args_list) == sorted(map(str, paths * 3))
     composite_read.assert_called_once_with(
         Path(composite_config.__file__).parent / 'configs/composite/balanced.json')
-    runner.assert_called_once_with(token='synthetic-token', prepared_strategy=prepared,
-                                   dst=serverless.DEFAULT_DST_ACCOUNT)
-    assert runner.return_value.method_calls == [call.run_sync()]
+    assert first == call(token='synthetic-token', prepared_strategy=prepared,
+                         dst=serverless.DEFAULT_DST_ACCOUNT)
+    assert second.kwargs['dst'] == '2193248994'
+    assert second.kwargs['prepared_strategy'].source_display == 'btcusdperpa'
+    assert runner.return_value.method_calls == [call.run_sync(), call.run_sync()]
     assert result['body'] == f'Success sync, BALANCED {serverless.DEFAULT_DST_ACCOUNT}!'
 
 
@@ -630,21 +631,9 @@ def test_cloud_destination_is_an_opaque_string(monkeypatch, dst):
 
 
 @pytest.mark.parametrize('destination', [None, '', '2141399550', 'configured-account'])
-@pytest.mark.parametrize('payload', ['', '{"queryStringParameters":{"dst":""}}'])
 @pytest.mark.parametrize('primary', ['COMPOSITE', 'NEO'])
-def test_cloud_timer_runs_the_scheduled_neo_account(monkeypatch, destination, payload, primary):
-    """The standard schedule adds its own NEO account and ignores the timer payload."""
-    # https://yandex.cloud/ru/docs/functions/concepts/trigger/timer#format
-    event = {'messages': [{
-        'event_metadata': {
-            'event_id': 'synthetic-event',
-            'event_type': 'yandex.cloud.events.serverless.triggers.TimerMessage',
-            'created_at': '2026-10-24T12:00:00Z',
-            'cloud_id': 'synthetic-cloud',
-            'folder_id': 'synthetic-folder',
-        },
-        'details': {'trigger_id': 'synthetic-trigger', 'payload': payload},
-    }]}
+def test_cloud_default_neo_pass_respects_primary_selection(monkeypatch, destination, primary):
+    """Only the default primary selection adds the second account."""
     monkeypatch.setenv('INVEST_TOKEN', 'synthetic-token')
     if destination is not None:
         monkeypatch.setenv('DST_ACCOUNT', destination)
@@ -658,7 +647,7 @@ def test_cloud_timer_runs_the_scheduled_neo_account(monkeypatch, destination, pa
     with patch.object(serverless, 'Runner', autospec=True, spec_set=True) as runner, \
             patch.object(serverless, 'configure_yc_logging'):
         runner.return_value.run_sync.return_value = NOOP
-        result = serverless.handler(event, SimpleNamespace(
+        result = serverless.handler(None, SimpleNamespace(
             get_remaining_time_in_millis=remaining_time))
     assert result['headers']['X-Execution-Outcome'] == 'NOOP'
     primary_call = runner.call_args_list[0].kwargs
@@ -710,6 +699,7 @@ def test_cloud_http_event_keeps_destination_selection(monkeypatch, query):
 def test_cloud_partial_index_selection(monkeypatch, location, source):
     """Explicit INDEX needs src; src alone names a COMPOSITE config."""
     monkeypatch.setenv('INVEST_TOKEN', 'synthetic-token')
+    monkeypatch.setenv('DST_ACCOUNT', 'configured-account')
     query = {}
     name, value = ('algoritm', 'INDEX') if source is None else ('src', source)
     if location == 'query':

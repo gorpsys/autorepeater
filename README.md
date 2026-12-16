@@ -1433,7 +1433,7 @@ ACCOUNT следит за событиями позиций исходного �
 
 ## Работа в облаке
 
-Yandex Cloud Functions вызывает `handler.handler`. Штатный таймер выполняет
+Yandex Cloud Functions вызывает `handler.handler`. Штатный вызов без параметров выполняет
 `COMPOSITE/BALANCED` на счёте `2141399550` и затем отдельный
 `Runner.run_sync()` для `NEO/btcusdperpa` на счёте `2193248994`.
 Оба исхода пишутся в журнал. HTTP-ответ содержит исход основного прохода.
