@@ -90,7 +90,7 @@ Dst при отсутствии query-ключа: DST_ACCOUNT/DEFAULT_DST_ACCOUN
 Явный dst: непустая строка, не только пробелы; не преобразовывать ID.
 Пустой/null/нестроковый dst отвергать до SDK-клиента, без fallback.
 Event и queryStringParameters — JSON-объекты. event=None, отсутствие query
-и query=None означают отсутствие параметров. TimerMessage без query для
+и query=None означают отсутствие параметров. Штатный вызов без query для
 COMPOSITE/BALANCED на 2141399550 добавляет следом NEO/btcusdperpa на 2193248994.
 При других настройках выполняется один выбранный проход. details.payload не задаёт параметры.
 Оба прохода готовятся до создания клиента и выполняются последовательно.

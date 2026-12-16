@@ -12,7 +12,6 @@ DEFAULT_ALGORITM = 'COMPOSITE'
 DEFAULT_SRC = 'BALANCED'
 SCHEDULED_NEO_SRC = 'btcusdperpa'
 SCHEDULED_NEO_DST = '2193248994'
-TIMER_EVENT_TYPE = 'yandex.cloud.events.serverless.triggers.TimerMessage'
 
 
 def get_query_params(event):
@@ -40,17 +39,6 @@ def get_param(params, name, env_name, default=None):
     return default
 
 
-def _timer_invocation(event):
-    messages = event.get('messages') if event is not None else None
-    if not isinstance(messages, list):
-        return False
-    for message in messages:
-        metadata = message.get('event_metadata') if isinstance(message, dict) else None
-        if isinstance(metadata, dict) and metadata.get('event_type') == TIMER_EVENT_TYPE:
-            return True
-    return False
-
-
 def _run_sync(prepared, dst, token, budget):
     outcome = Runner(token=token, prepared_strategy=prepared, dst=dst, **budget).run_sync()
     if outcome is None:
@@ -61,7 +49,7 @@ def _run_sync(prepared, dst, token, budget):
 
 
 def handler(event, context):
-    """Run the selected account sync and the additional NEO pass on the timer."""
+    """Run the selected account sync and the default cloud launch's NEO pass."""
     configure_yc_logging()
 
     params = get_query_params(event)
@@ -75,8 +63,7 @@ def handler(event, context):
         raise ValueError('dst must be a nonempty string')
     dst = get_param(params, 'dst', 'DST_ACCOUNT', DEFAULT_DST_ACCOUNT)
     scheduled_neo = None
-    if (not params and (algoritm, src, dst) == (DEFAULT_ALGORITM, DEFAULT_SRC, DEFAULT_DST_ACCOUNT)
-            and _timer_invocation(event)):
+    if not params and (algoritm, src, dst) == (DEFAULT_ALGORITM, DEFAULT_SRC, DEFAULT_DST_ACCOUNT):
         scheduled_neo = prepare_strategy('NEO', SCHEDULED_NEO_SRC,
                                          warn=reporting.print_config_warning)
     print_launch(algoritm, src, dst)

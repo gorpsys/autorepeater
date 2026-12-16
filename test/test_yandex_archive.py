@@ -719,8 +719,7 @@ with patch('t_tech.invest.Client', side_effect=AssertionError('SDK client forbid
         with patch.object(serverless, 'Runner', autospec=True, spec_set=True) as launch, \
                 patch.dict(os.environ, {'INVEST_TOKEN': 'test-token'}):
             launch.return_value.run_sync.return_value = no_execution
-            result = handler.handler({'messages': [{'event_metadata': {
-                'event_type': 'yandex.cloud.events.serverless.triggers.TimerMessage'}}]}, None)
+            result = handler.handler(None, None)
             assert result['body'] == 'Success sync, BALANCED 2141399550!'
             assert result['headers']['X-Execution-Outcome'] == 'NOOP'
             primary, scheduled = (item.kwargs for item in launch.call_args_list)
