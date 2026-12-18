@@ -580,442 +580,442 @@
     {
       "ticker": "AFKS",
       "reference_price_currency": "RUB",
-      "reference_price": "7.079",
-      "effective_quantity": "1958950000",
+      "reference_price": "7.672",
+      "effective_quantity": "1958950000.000000000",
       "free_float": "0.29",
-      "weight_limit": "0.7",
-      "reference_weight": "0.25",
-      "reference_index_capitalization": "13867407050"
+      "weight_limit": "0.7000000",
+      "reference_weight": "0.26",
+      "reference_index_capitalization": "15029064400.000000000000"
     },
     {
       "ticker": "AFLT",
       "reference_price_currency": "RUB",
-      "reference_price": "32",
-      "effective_quantity": "795154243",
+      "reference_price": "34.36",
+      "effective_quantity": "795154243.000000000",
       "free_float": "0.25",
-      "weight_limit": "0.8",
-      "reference_weight": "0.46",
-      "reference_index_capitalization": "25444935776"
+      "weight_limit": "0.8000000",
+      "reference_weight": "0.48",
+      "reference_index_capitalization": "27321499789.48000000000"
     },
     {
       "ticker": "ALRS",
       "reference_price_currency": "RUB",
-      "reference_price": "18.93",
-      "effective_quantity": "0",
+      "reference_price": "21.62",
+      "effective_quantity": "1001635325.680000000",
       "free_float": "0.34",
-      "weight_limit": "0.4",
-      "reference_weight": "0.34",
-      "reference_index_capitalization": "18960956715.12"
+      "weight_limit": "0.4000000",
+      "reference_weight": "0.38",
+      "reference_index_capitalization": "21655355741.20160000000"
     },
     {
       "ticker": "BSPB",
       "reference_price_currency": "RUB",
-      "reference_price": "262.75",
-      "effective_quantity": "0",
+      "reference_price": "237.15",
+      "effective_quantity": "92214719.310000000",
       "free_float": "0.21",
-      "weight_limit": "1",
-      "reference_weight": "0.44",
-      "reference_index_capitalization": "24574321567.48"
+      "weight_limit": "1.0000000",
+      "reference_weight": "0.39",
+      "reference_index_capitalization": "21868720684.36650000000"
     },
     {
       "ticker": "CBOM",
       "reference_price_currency": "RUB",
-      "reference_price": "8.815",
-      "effective_quantity": "0",
-      "free_float": "0.22",
-      "weight_limit": "0.7",
-      "reference_weight": "0.81",
-      "reference_index_capitalization": "45381165440.19"
+      "reference_price": "10.12",
+      "effective_quantity": "5382183288.426000000",
+      "free_float": "0.23",
+      "weight_limit": "0.7000000",
+      "reference_weight": "0.96",
+      "reference_index_capitalization": "54467694878.87112000000"
     },
     {
       "ticker": "CHMF",
       "reference_price_currency": "RUB",
-      "reference_price": "623.8",
-      "effective_quantity": "0",
+      "reference_price": "622.4",
+      "effective_quantity": "77070116.720000000",
       "free_float": "0.23",
-      "weight_limit": "0.4",
-      "reference_weight": "0.86",
-      "reference_index_capitalization": "48076338809.94"
+      "weight_limit": "0.4000000",
+      "reference_weight": "0.85",
+      "reference_index_capitalization": "47968440646.5280000000"
     },
     {
       "ticker": "CNRU",
       "reference_price_currency": "RUB",
-      "reference_price": "657.2",
-      "effective_quantity": "31068196",
-      "free_float": "0.4",
-      "weight_limit": "1",
-      "reference_weight": "0.37",
-      "reference_index_capitalization": "20418018411.2"
+      "reference_price": "757.8",
+      "effective_quantity": "28738081.300000000",
+      "free_float": "0.37",
+      "weight_limit": "1.0000000",
+      "reference_weight": "0.38",
+      "reference_index_capitalization": "21777718009.1400000000"
     },
     {
       "ticker": "DOMRF",
       "reference_price_currency": "RUB",
-      "reference_price": "2025",
-      "effective_quantity": "0",
-      "free_float": "0.1",
-      "weight_limit": "1",
-      "reference_weight": "0.65",
-      "reference_index_capitalization": "36427465395"
+      "reference_price": "2204.6",
+      "effective_quantity": "17988871.800000000",
+      "free_float": "0.10",
+      "weight_limit": "1.0000000",
+      "reference_weight": "0.70",
+      "reference_index_capitalization": "39658266770.2800000000"
     },
     {
       "ticker": "ENPG",
       "reference_price_currency": "RUB",
-      "reference_price": "288.65",
-      "effective_quantity": "0",
+      "reference_price": "296",
+      "effective_quantity": "84966903.168000000",
       "free_float": "0.19",
-      "weight_limit": "0.7",
+      "weight_limit": "0.7000000",
       "reference_weight": "0.44",
-      "reference_index_capitalization": "24525796599.44"
+      "reference_index_capitalization": "25150203337.728000000"
     },
     {
       "ticker": "FLOT",
       "reference_price_currency": "RUB",
-      "reference_price": "81.16",
-      "effective_quantity": "0",
+      "reference_price": "77.58",
+      "effective_quantity": "265999316.912000000",
       "free_float": "0.16",
-      "weight_limit": "0.7",
-      "reference_weight": "0.39",
-      "reference_index_capitalization": "21588504560.58"
+      "weight_limit": "0.7000000",
+      "reference_weight": "0.36",
+      "reference_index_capitalization": "20636227006.03296000000"
     },
     {
       "ticker": "GAZP",
       "reference_price_currency": "RUB",
-      "reference_price": "96.39",
-      "effective_quantity": "0",
+      "reference_price": "102.11",
+      "effective_quantity": "5563275531.500000000",
       "free_float": "0.47",
-      "weight_limit": "0.5",
-      "reference_weight": "9.59",
-      "reference_index_capitalization": "536244128481.29"
+      "weight_limit": "0.5000000",
+      "reference_weight": "10.02",
+      "reference_index_capitalization": "568066064521.46500000000"
     },
     {
       "ticker": "GMKN",
       "reference_price_currency": "RUB",
-      "reference_price": "117.76",
-      "effective_quantity": "0",
-      "free_float": "0.33",
-      "weight_limit": "0.4",
-      "reference_weight": "4.25",
-      "reference_index_capitalization": "237615755925.5"
+      "reference_price": "108.38",
+      "effective_quantity": "2140087558.000000000",
+      "free_float": "0.35",
+      "weight_limit": "0.4000000",
+      "reference_weight": "4.09",
+      "reference_index_capitalization": "231942689536.04000000000"
     },
     {
       "ticker": "HEAD",
       "reference_price_currency": "RUB",
-      "reference_price": "2712",
-      "effective_quantity": "0",
+      "reference_price": "2616",
+      "effective_quantity": "25008006.540000000",
       "free_float": "0.53",
-      "weight_limit": "1",
-      "reference_weight": "1.21",
-      "reference_index_capitalization": "67821713736.48"
+      "weight_limit": "1.0000000",
+      "reference_weight": "1.15",
+      "reference_index_capitalization": "65420945108.640000000"
     },
     {
       "ticker": "IRAO",
       "reference_price_currency": "RUB",
-      "reference_price": "2.34",
-      "effective_quantity": "23385600000",
-      "free_float": "0.32",
-      "weight_limit": "0.7",
-      "reference_weight": "0.98",
-      "reference_index_capitalization": "54722304000"
+      "reference_price": "2.4255",
+      "effective_quantity": "24847200000.000000000",
+      "free_float": "0.34",
+      "weight_limit": "0.7000000",
+      "reference_weight": "1.06",
+      "reference_index_capitalization": "60266883600.0000000000000"
     },
     {
       "ticker": "LKOH",
       "reference_price_currency": "RUB",
-      "reference_price": "5299.5",
-      "effective_quantity": "0",
+      "reference_price": "5838",
+      "effective_quantity": "145726112.145998022",
       "free_float": "0.59",
-      "weight_limit": "0.4226207",
-      "reference_weight": "16.38",
-      "reference_index_capitalization": "915559923795.19"
+      "weight_limit": "0.3564809",
+      "reference_weight": "15.00",
+      "reference_index_capitalization": "850749042708.336452436"
     },
     {
       "ticker": "MAGN",
       "reference_price_currency": "RUB",
-      "reference_price": "20.27",
-      "effective_quantity": "1340919600",
-      "free_float": "0.2",
-      "weight_limit": "0.6",
+      "reference_price": "20.85",
+      "effective_quantity": "1340919600.000000000",
+      "free_float": "0.20",
+      "weight_limit": "0.6000000",
       "reference_weight": "0.49",
-      "reference_index_capitalization": "27180440292"
+      "reference_index_capitalization": "27958173660.00000000000"
     },
     {
       "ticker": "MDMG",
       "reference_price_currency": "RUB",
-      "reference_price": "1284",
-      "effective_quantity": "0",
+      "reference_price": "1259.7",
+      "effective_quantity": "18255377.430000000",
       "free_float": "0.27",
-      "weight_limit": "0.9",
-      "reference_weight": "0.42",
-      "reference_index_capitalization": "23439904620.12"
+      "weight_limit": "0.9000000",
+      "reference_weight": "0.41",
+      "reference_index_capitalization": "22996298948.5710000000"
     },
     {
       "ticker": "MOEX",
       "reference_price_currency": "RUB",
-      "reference_price": "147.55",
-      "effective_quantity": "0",
+      "reference_price": "161.08",
+      "effective_quantity": "416581466.814000000",
       "free_float": "0.61",
-      "weight_limit": "0.3",
-      "reference_weight": "1.1",
-      "reference_index_capitalization": "61466695428.41"
+      "weight_limit": "0.3000000",
+      "reference_weight": "1.18",
+      "reference_index_capitalization": "67102942674.39912000000"
     },
     {
       "ticker": "MTSS",
       "reference_price_currency": "RUB",
-      "reference_price": "174.05",
-      "effective_quantity": "0",
-      "free_float": "0.41",
-      "weight_limit": "0.4",
-      "reference_weight": "1.02",
-      "reference_index_capitalization": "57042203353.12"
+      "reference_price": "172.3",
+      "effective_quantity": "311747525.700000000",
+      "free_float": "0.52",
+      "weight_limit": "0.3000000",
+      "reference_weight": "0.95",
+      "reference_index_capitalization": "53714098678.1100000000"
     },
     {
       "ticker": "NLMK",
       "reference_price_currency": "RUB",
-      "reference_price": "68.14",
-      "effective_quantity": "0",
+      "reference_price": "68.32",
+      "effective_quantity": "629288860.200000000",
       "free_float": "0.21",
-      "weight_limit": "0.5",
-      "reference_weight": "0.77",
-      "reference_index_capitalization": "42879742934.03"
+      "weight_limit": "0.5000000",
+      "reference_weight": "0.76",
+      "reference_index_capitalization": "42993014928.86400000000"
     },
     {
       "ticker": "NVTK",
       "reference_price_currency": "RUB",
-      "reference_price": "1030.3",
-      "effective_quantity": "255049704",
+      "reference_price": "1002.3",
+      "effective_quantity": "255049704.000000000",
       "free_float": "0.21",
-      "weight_limit": "0.4",
-      "reference_weight": "4.7",
-      "reference_index_capitalization": "262777710031.2"
+      "weight_limit": "0.4000000",
+      "reference_weight": "4.51",
+      "reference_index_capitalization": "255636318319.2000000000"
     },
     {
       "ticker": "OZON",
       "reference_price_currency": "RUB",
-      "reference_price": "2919",
-      "effective_quantity": "0",
+      "reference_price": "3482.5",
+      "effective_quantity": "56267570.580000000",
       "free_float": "0.26",
-      "weight_limit": "1",
-      "reference_weight": "2.94",
-      "reference_index_capitalization": "164245038523.02"
+      "weight_limit": "1.0000000",
+      "reference_weight": "3.45",
+      "reference_index_capitalization": "195951814544.8500000000"
     },
     {
       "ticker": "PHOR",
       "reference_price_currency": "RUB",
-      "reference_price": "5043",
-      "effective_quantity": "7511000",
+      "reference_price": "5119",
+      "effective_quantity": "7511000.000000000",
       "free_float": "0.29",
-      "weight_limit": "0.2",
+      "weight_limit": "0.2000000",
       "reference_weight": "0.68",
-      "reference_index_capitalization": "37877973000"
+      "reference_index_capitalization": "38448809000.000000000"
     },
     {
       "ticker": "PLZL",
       "reference_price_currency": "RUB",
-      "reference_price": "968",
-      "effective_quantity": "0",
+      "reference_price": "1005.6",
+      "effective_quantity": "119741072.088000000",
       "free_float": "0.22",
-      "weight_limit": "0.4",
-      "reference_weight": "2.07",
-      "reference_index_capitalization": "115909357781.18"
+      "weight_limit": "0.4000000",
+      "reference_weight": "2.12",
+      "reference_index_capitalization": "120411622091.6928000000"
     },
     {
       "ticker": "POSI",
       "reference_price_currency": "RUB",
-      "reference_price": "1026",
-      "effective_quantity": "19227780",
+      "reference_price": "1308.8",
+      "effective_quantity": "19227780.000000000",
       "free_float": "0.27",
-      "weight_limit": "1",
-      "reference_weight": "0.35",
-      "reference_index_capitalization": "19727702280"
+      "weight_limit": "1.0000000",
+      "reference_weight": "0.44",
+      "reference_index_capitalization": "25165318464.0000000000"
     },
     {
       "ticker": "RAGR",
       "reference_price_currency": "RUB",
-      "reference_price": "69.38",
-      "effective_quantity": "191749920",
-      "free_float": "0.2",
-      "weight_limit": "1",
-      "reference_weight": "0.24",
-      "reference_index_capitalization": "13303609449.6"
+      "reference_price": "68.78",
+      "effective_quantity": "191749920.000000000",
+      "free_float": "0.20",
+      "weight_limit": "1.0000000",
+      "reference_weight": "0.23",
+      "reference_index_capitalization": "13188559497.60000000000"
     },
     {
       "ticker": "RENI",
       "reference_price_currency": "RUB",
-      "reference_price": "66.84",
-      "effective_quantity": "0",
+      "reference_price": "65",
+      "effective_quantity": "178224889.600000000",
       "free_float": "0.32",
-      "weight_limit": "1",
-      "reference_weight": "0.21",
-      "reference_index_capitalization": "11912551620.86"
+      "weight_limit": "1.0000000",
+      "reference_weight": "0.20",
+      "reference_index_capitalization": "11584617824.000000000"
     },
     {
       "ticker": "ROSN",
       "reference_price_currency": "RUB",
-      "reference_price": "352.25",
-      "effective_quantity": "0",
+      "reference_price": "328.1",
+      "effective_quantity": "466319823.948000000",
       "free_float": "0.11",
-      "weight_limit": "0.4",
-      "reference_weight": "2.94",
-      "reference_index_capitalization": "164261157985.68"
+      "weight_limit": "0.4000000",
+      "reference_weight": "2.70",
+      "reference_index_capitalization": "152999534237.3388000000"
     },
     {
       "ticker": "RTKM",
       "reference_price_currency": "RUB",
-      "reference_price": "38.63",
-      "effective_quantity": "0",
+      "reference_price": "42.29",
+      "effective_quantity": "666448579.587000000",
       "free_float": "0.29",
-      "weight_limit": "0.7",
-      "reference_weight": "0.46",
-      "reference_index_capitalization": "25744908629.45"
+      "weight_limit": "0.7000000",
+      "reference_weight": "0.50",
+      "reference_index_capitalization": "28184110430.73423000000"
     },
     {
       "ticker": "RUAL",
       "reference_price_currency": "RUB",
-      "reference_price": "23.195",
-      "effective_quantity": "0",
-      "free_float": "0.18",
-      "weight_limit": "0.7",
-      "reference_weight": "0.79",
-      "reference_index_capitalization": "44402649445.24"
+      "reference_price": "22.055",
+      "effective_quantity": "1914319872.612000000",
+      "free_float": "0.21",
+      "weight_limit": "0.6000000",
+      "reference_weight": "0.74",
+      "reference_index_capitalization": "42220324790.457660000000"
     },
     {
       "ticker": "SBER",
       "reference_price_currency": "RUB",
-      "reference_price": "272.45",
-      "effective_quantity": "0",
+      "reference_price": "287.95",
+      "effective_quantity": "2476244331.338688000",
       "free_float": "0.48",
-      "weight_limit": "0.2389355",
-      "reference_weight": "12.07",
-      "reference_index_capitalization": "674527989054.97"
+      "weight_limit": "0.2389797",
+      "reference_weight": "12.57",
+      "reference_index_capitalization": "713034555208.97520960000"
     },
     {
       "ticker": "SBERP",
       "reference_price_currency": "RUB",
-      "reference_price": "273.27",
-      "effective_quantity": "477871000",
-      "free_float": "1",
-      "weight_limit": "0.477871",
-      "reference_weight": "2.34",
-      "reference_index_capitalization": "130587808170"
+      "reference_price": "288.13",
+      "effective_quantity": "477959400.000000000",
+      "free_float": "1.00",
+      "weight_limit": "0.4779594",
+      "reference_weight": "2.43",
+      "reference_index_capitalization": "137714441922.00000000000"
     },
     {
       "ticker": "SNGS",
       "reference_price_currency": "RUB",
-      "reference_price": "15.195",
-      "effective_quantity": "0",
+      "reference_price": "15.755",
+      "effective_quantity": "6252049073.375000000",
       "free_float": "0.25",
-      "weight_limit": "0.7",
-      "reference_weight": "1.7",
-      "reference_index_capitalization": "94999885669.93"
+      "weight_limit": "0.7000000",
+      "reference_weight": "1.74",
+      "reference_index_capitalization": "98501033151.023125000000"
     },
     {
       "ticker": "SNGSP",
       "reference_price_currency": "RUB",
-      "reference_price": "40.435",
-      "effective_quantity": "0",
+      "reference_price": "42.095",
+      "effective_quantity": "2811229355.775000000",
       "free_float": "0.73",
-      "weight_limit": "0.5",
-      "reference_weight": "2.03",
-      "reference_index_capitalization": "113672059000.76"
+      "weight_limit": "0.5000000",
+      "reference_weight": "2.09",
+      "reference_index_capitalization": "118338699731.348625000000"
     },
     {
       "ticker": "SVCB",
       "reference_price_currency": "RUB",
-      "reference_price": "9.33",
-      "effective_quantity": "0",
-      "free_float": "0.17",
-      "weight_limit": "1",
-      "reference_weight": "0.64",
-      "reference_index_capitalization": "35712990666.22"
+      "reference_price": "10.78",
+      "effective_quantity": "3602596624.800000000",
+      "free_float": "0.16",
+      "weight_limit": "1.0000000",
+      "reference_weight": "0.68",
+      "reference_index_capitalization": "38835991615.34400000000"
     },
     {
       "ticker": "T",
       "reference_price_currency": "RUB",
-      "reference_price": "249.18",
-      "effective_quantity": "0",
+      "reference_price": "281.82",
+      "effective_quantity": "1094561126.880000000",
       "free_float": "0.51",
-      "weight_limit": "0.8",
-      "reference_weight": "4.88",
-      "reference_index_capitalization": "272742741595.96"
+      "weight_limit": "0.8000000",
+      "reference_weight": "5.44",
+      "reference_index_capitalization": "308469216777.32160000000"
     },
     {
       "ticker": "TATN",
       "reference_price_currency": "RUB",
-      "reference_price": "627.6",
-      "effective_quantity": "0",
+      "reference_price": "553.9",
+      "effective_quantity": "533779221.500000000",
       "free_float": "0.49",
-      "weight_limit": "0.5",
-      "reference_weight": "5.99",
-      "reference_index_capitalization": "334999839413.4"
+      "weight_limit": "0.5000000",
+      "reference_weight": "5.21",
+      "reference_index_capitalization": "295660310788.8500000000"
     },
     {
       "ticker": "TATNP",
       "reference_price_currency": "RUB",
-      "reference_price": "599.7",
-      "effective_quantity": "116531715",
+      "reference_price": "548.9",
+      "effective_quantity": "116531715.000000000",
       "free_float": "0.79",
-      "weight_limit": "1",
-      "reference_weight": "1.25",
-      "reference_index_capitalization": "69884069485.5"
+      "weight_limit": "1.0000000",
+      "reference_weight": "1.13",
+      "reference_index_capitalization": "63964258363.5000000000"
     },
     {
       "ticker": "TRNFP",
       "reference_price_currency": "RUB",
-      "reference_price": "1019.8",
-      "effective_quantity": "27054825",
+      "reference_price": "1009.8",
+      "effective_quantity": "27054825.000000000",
       "free_float": "0.58",
-      "weight_limit": "0.3",
-      "reference_weight": "0.49",
-      "reference_index_capitalization": "27590510535"
+      "weight_limit": "0.3000000",
+      "reference_weight": "0.48",
+      "reference_index_capitalization": "27319962285.0000000000"
     },
     {
       "ticker": "UGLD",
       "reference_price_currency": "RUB",
-      "reference_price": "0.722",
-      "effective_quantity": "0",
-      "free_float": "0.11",
-      "weight_limit": "1",
-      "reference_weight": "0.32",
-      "reference_index_capitalization": "17693096191.71"
+      "reference_price": "0.6369",
+      "effective_quantity": "13366730943.120000000",
+      "free_float": "0.06",
+      "weight_limit": "1.0000000",
+      "reference_weight": "0.15",
+      "reference_index_capitalization": "8513270937.6731280000000"
     },
     {
       "ticker": "VKCO",
       "reference_price_currency": "RUB",
-      "reference_price": "110.9",
-      "effective_quantity": "0",
-      "free_float": "0.2",
-      "weight_limit": "0.9",
-      "reference_weight": "0.2",
-      "reference_index_capitalization": "11436313241.16"
+      "reference_price": "219.1",
+      "effective_quantity": "100258231.500000000",
+      "free_float": "0.25",
+      "weight_limit": "0.7000000",
+      "reference_weight": "0.39",
+      "reference_index_capitalization": "21966578521.6500000000"
     },
     {
       "ticker": "VTBR",
       "reference_price_currency": "RUB",
-      "reference_price": "52.57",
-      "effective_quantity": "0",
-      "free_float": "0.2",
-      "weight_limit": "1",
-      "reference_weight": "2.43",
-      "reference_index_capitalization": "135922536097.82"
+      "reference_price": "56.295",
+      "effective_quantity": "2585553283.200000000",
+      "free_float": "0.20",
+      "weight_limit": "1.0000000",
+      "reference_weight": "2.57",
+      "reference_index_capitalization": "145553722077.744000000000"
     },
     {
       "ticker": "X5",
       "reference_price_currency": "RUB",
-      "reference_price": "1791.5",
-      "effective_quantity": "0",
+      "reference_price": "2343.5",
+      "effective_quantity": "78756132.880000000",
       "free_float": "0.29",
-      "weight_limit": "1",
-      "reference_weight": "2.52",
-      "reference_index_capitalization": "141091612054.52"
+      "weight_limit": "1.0000000",
+      "reference_weight": "3.25",
+      "reference_index_capitalization": "184564997404.2800000000"
     },
     {
       "ticker": "YDEX",
       "reference_price_currency": "RUB",
-      "reference_price": "3547",
-      "effective_quantity": "0",
+      "reference_price": "3282",
+      "effective_quantity": "103195840.540000000",
       "free_float": "0.26",
-      "weight_limit": "1",
-      "reference_weight": "6.53",
-      "reference_index_capitalization": "365211069204.54"
+      "weight_limit": "1.0000000",
+      "reference_weight": "5.97",
+      "reference_index_capitalization": "338688748652.280000000"
     }
   ]
 }
