@@ -1,5 +1,6 @@
 # pylint: disable=R0913, R0917, too-many-lines
 """tests"""
+import csv
 import hashlib
 import inspect
 import json
@@ -10,7 +11,7 @@ import subprocess
 import sys
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
-from decimal import Decimal, DivisionByZero
+from decimal import Decimal, DivisionByZero, ROUND_HALF_UP, localcontext
 from pathlib import Path
 from unittest.mock import ANY, Mock, call, create_autospec, patch
 from zipfile import ZipFile
@@ -1824,55 +1825,6 @@ def test_cloud_logging(level, expected, monkeypatch):
     assert result['logger'] == logging_config.LOGGER_NAME
 
 
-# Exact transcription of the approved reference table, including its precision.
-IMOEX_REFERENCE_ROWS = [
-    ('AFKS', '7.079', '1958950000', '0.29', '0.7', '0.25', '13867407050'),
-    ('AFLT', '32', '795154243', '0.25', '0.8', '0.46', '25444935776'),
-    ('ALRS', '18.93', '0', '0.34', '0.4', '0.34', '18960956715.12'),
-    ('BSPB', '262.75', '0', '0.21', '1', '0.44', '24574321567.48'),
-    ('CBOM', '8.815', '0', '0.22', '0.7', '0.81', '45381165440.19'),
-    ('CHMF', '623.8', '0', '0.23', '0.4', '0.86', '48076338809.94'),
-    ('CNRU', '657.2', '31068196', '0.4', '1', '0.37', '20418018411.2'),
-    ('DOMRF', '2025', '0', '0.1', '1', '0.65', '36427465395'),
-    ('ENPG', '288.65', '0', '0.19', '0.7', '0.44', '24525796599.44'),
-    ('FLOT', '81.16', '0', '0.16', '0.7', '0.39', '21588504560.58'),
-    ('GAZP', '96.39', '0', '0.47', '0.5', '9.59', '536244128481.29'),
-    ('GMKN', '117.76', '0', '0.33', '0.4', '4.25', '237615755925.5'),
-    ('HEAD', '2712', '0', '0.53', '1', '1.21', '67821713736.48'),
-    ('IRAO', '2.34', '23385600000', '0.32', '0.7', '0.98', '54722304000'),
-    ('LKOH', '5299.5', '0', '0.59', '0.4226207', '16.38', '915559923795.19'),
-    ('MAGN', '20.27', '1340919600', '0.2', '0.6', '0.49', '27180440292'),
-    ('MDMG', '1284', '0', '0.27', '0.9', '0.42', '23439904620.12'),
-    ('MOEX', '147.55', '0', '0.61', '0.3', '1.1', '61466695428.41'),
-    ('MTSS', '174.05', '0', '0.41', '0.4', '1.02', '57042203353.12'),
-    ('NLMK', '68.14', '0', '0.21', '0.5', '0.77', '42879742934.03'),
-    ('NVTK', '1030.3', '255049704', '0.21', '0.4', '4.7', '262777710031.2'),
-    ('OZON', '2919', '0', '0.26', '1', '2.94', '164245038523.02'),
-    ('PHOR', '5043', '7511000', '0.29', '0.2', '0.68', '37877973000'),
-    ('PLZL', '968', '0', '0.22', '0.4', '2.07', '115909357781.18'),
-    ('POSI', '1026', '19227780', '0.27', '1', '0.35', '19727702280'),
-    ('RAGR', '69.38', '191749920', '0.2', '1', '0.24', '13303609449.6'),
-    ('RENI', '66.84', '0', '0.32', '1', '0.21', '11912551620.86'),
-    ('ROSN', '352.25', '0', '0.11', '0.4', '2.94', '164261157985.68'),
-    ('RTKM', '38.63', '0', '0.29', '0.7', '0.46', '25744908629.45'),
-    ('RUAL', '23.195', '0', '0.18', '0.7', '0.79', '44402649445.24'),
-    ('SBER', '272.45', '0', '0.48', '0.2389355', '12.07', '674527989054.97'),
-    ('SBERP', '273.27', '477871000', '1', '0.477871', '2.34', '130587808170'),
-    ('SNGS', '15.195', '0', '0.25', '0.7', '1.7', '94999885669.93'),
-    ('SNGSP', '40.435', '0', '0.73', '0.5', '2.03', '113672059000.76'),
-    ('SVCB', '9.33', '0', '0.17', '1', '0.64', '35712990666.22'),
-    ('T', '249.18', '0', '0.51', '0.8', '4.88', '272742741595.96'),
-    ('TATN', '627.6', '0', '0.49', '0.5', '5.99', '334999839413.4'),
-    ('TATNP', '599.7', '116531715', '0.79', '1', '1.25', '69884069485.5'),
-    ('TRNFP', '1019.8', '27054825', '0.58', '0.3', '0.49', '27590510535'),
-    ('UGLD', '0.722', '0', '0.11', '1', '0.32', '17693096191.71'),
-    ('VKCO', '110.9', '0', '0.2', '0.9', '0.2', '11436313241.16'),
-    ('VTBR', '52.57', '0', '0.2', '1', '2.43', '135922536097.82'),
-    ('X5', '1791.5', '0', '0.29', '1', '2.52', '141091612054.52'),
-    ('YDEX', '3547', '0', '0.26', '1', '6.53', '365211069204.54'),
-]
-
-
 @pytest.fixture(name='index_config_data')
 def fixture_index_config_data():
     """A valid minimal base whose rounded percentage need not sum to 100."""
@@ -2185,29 +2137,28 @@ def test_index_config_packaged_reference():
     """All 44 rows retain the approved values and rounded reference percentages."""
     path = Path(__file__).resolve().parents[1] / 'autorepeater' / 'configs' / 'imoex.json'
     raw = json.loads(path.read_text(encoding='utf-8'))
-    fields = (
-        'ticker', 'reference_price', 'effective_quantity', 'free_float',
-        'weight_limit', 'reference_weight', 'reference_index_capitalization',
-    )
-    assert [tuple(row[field] for field in fields) for row in raw['instruments']] == (
-        IMOEX_REFERENCE_ROWS)
+    # MOEX archive, sheet 18.12.2026: https://www.moex.com/ru/documents/15237
+    # Join by ticker to ISS TQBR LEGALCLOSEPRICE for 30.11.2026.
+    # https://iss.moex.com/iss/history/engines/stock/markets/shares/boards/TQBR/securities.json
+    # Effective quantity is issued shares times free float and the restricting coefficient.
+    reference = Path(__file__).parent / 'data' / 'imoex_december_2026_reference.csv'
+    with reference.open(encoding='utf-8', newline='') as source:
+        assert raw['instruments'] == list(csv.DictReader(source))
     config = load_index_config(path)
     assert config.name == 'IMOEX'
     assert config.max_lot_weight_error == Decimal('0.05')
     assert config.min_position_value == Decimal('3000')
     assert len(config.instruments) == 44
-    assert sum(item.reference_weight for item in config.instruments) == Decimal('99.99')
-    total = sum(item.reference_index_capitalization for item in config.instruments)
-    for item in config.instruments:
-        weight = item.reference_index_capitalization * 100 / total
-        assert abs(weight - item.reference_weight) <= Decimal('0.005'), item.ticker
-        if item.effective_quantity:
-            assert abs(item.effective_quantity * item.reference_price
-                       - item.reference_index_capitalization) <= Decimal('0.005'), item.ticker
-    alrs = next(item for item in config.instruments if item.ticker == 'ALRS')
-    assert alrs.effective_quantity == Decimal('0')
-    assert alrs.reference_index_capitalization == Decimal('18960956715.12')
-    assert alrs.reference_price == Decimal('18.93')
+    with localcontext() as context:
+        context.prec = 50
+        assert sum(item.reference_weight for item in config.instruments) == Decimal('99.98')
+        total = sum(item.reference_index_capitalization for item in config.instruments)
+        for item in config.instruments:
+            capitalization = item.effective_quantity * item.reference_price
+            assert capitalization == item.reference_index_capitalization, item.ticker
+            weight = 100 * capitalization / total
+            rounded_weight = weight.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            assert item.reference_weight == rounded_weight, item.ticker
 
 
 @pytest.mark.parametrize('payload', ['', '{', '{"name": "IMOEX",}', 'not json'])
@@ -2404,7 +2355,7 @@ def index_calculation_case(rows, threshold='0.05'):
 
 
 def test_index_calculation_reference_weights():
-    """Reference prices recover the approved weights, including zero reference quantities."""
+    """Reference prices reproduce the packaged IMOEX weights."""
     path = Path(__file__).resolve().parents[1] / 'autorepeater' / 'configs' / 'imoex.json'
     config = load_index_config(path)
     snapshot = {item.ticker: IndexQuote(f'uid-{item.ticker}', item.reference_price, 1)
@@ -3174,10 +3125,7 @@ def test_index_public_snapshot_main_exclusions(public_index_snapshot):
     for ticker in ['SBER', 'TATN']:
         row = result.passes[0][ticker]
         assert row.lots == round(row.ideal_lots) - 1
-    packaged = load_index_config(
-        Path(__file__).resolve().parents[1] / 'autorepeater/configs/imoex.json')
-    assert packaged == config
-    assert IndexStrategy(packaged).build_target(snapshot, Decimal('154000')) == result.target
+    assert IndexStrategy(config).build_target(snapshot, Decimal('154000')) == result.target
 
 
 def rub_index_document(config):
