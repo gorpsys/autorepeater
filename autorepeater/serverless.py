@@ -1,11 +1,14 @@
 """Yandex Cloud Functions entrypoint."""
 import os
+from dataclasses import dataclass, field
 
 from autorepeater import reporting
+from autorepeater.execution import ExecutionOutcome
 from autorepeater.logging_config import configure_yc_logging, logger
 from autorepeater.reporting import print_launch
 from autorepeater.runner import Runner
 from autorepeater.strategies import prepare_strategy
+from autorepeater.strategy_contract import PreparedStrategy
 
 DEFAULT_DST_ACCOUNT = '2141399550'
 DEFAULT_ALGORITM = 'COMPOSITE'
@@ -48,6 +51,63 @@ def _run_sync(prepared, dst, token, budget):
     return outcome
 
 
+@dataclass
+class _CloudPass:
+    """Preparation and execution state for one selected cloud strategy."""
+
+    role: str
+    algoritm: str
+    src: str | None
+    dst: str | None = None
+    prepared: PreparedStrategy | None = field(init=False, default=None)
+    outcome: ExecutionOutcome | None = field(init=False, default=None)
+    error: Exception | None = field(init=False, default=None)
+
+    def prepare(self):
+        """Validate the selected config before any Runner is created."""
+        try:
+            self.prepared = prepare_strategy(
+                self.algoritm, self.src, warn=reporting.print_config_warning)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            self._fail('preparation', error)
+
+    def execute(self, token, budget):
+        """Run the prepared strategy on its destination account."""
+        try:
+            print_launch(self.algoritm, self.src, self.dst)
+            self.outcome = _run_sync(self.prepared, self.dst, token, budget)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            self._fail('execution', error)
+
+    def _fail(self, stage, error):
+        self.error = error
+        try:
+            logger.error('Pass failed: role=%s stage=%s error_type=%s',
+                         self.role, stage, type(error).__name__)
+        except Exception:  # pylint: disable=broad-exception-caught
+            # A logging failure must leave the original pass error in place.
+            pass
+
+
+def _raise_pass_errors(passes, common_error=None):
+    errors = [strategy_pass.error for strategy_pass in passes if strategy_pass.error is not None]
+    if common_error is not None:
+        errors.append(common_error)
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ExceptionGroup('Cloud strategy passes failed', errors) from None
+
+
+def _get_credentials_and_budget(params, context):
+    invest_token = get_param(params, 'token', 'INVEST_TOKEN')
+    if invest_token is None:
+        invest_token = os.environ['t_token']
+    remaining = getattr(context, 'get_remaining_time_in_millis', None)
+    budget = {'remaining_time_millis': remaining} if callable(remaining) else {}
+    return invest_token, budget
+
+
 def handler(event, context):
     """Run the selected account sync and the default cloud launch's NEO pass."""
     configure_yc_logging()
@@ -58,32 +118,41 @@ def handler(event, context):
         else os.environ.get('ALGORITM', DEFAULT_ALGORITM))
     default_src = DEFAULT_SRC if algoritm == DEFAULT_ALGORITM else None
     src = params['src'] if 'src' in params else os.environ.get('SRC_ACCOUNT', default_src)
-    prepared = prepare_strategy(algoritm, src, warn=reporting.print_config_warning)
+    primary = _CloudPass('primary', algoritm, src)
+    primary.prepare()
+    scheduled_pair = not params and (algoritm, src) == (DEFAULT_ALGORITM, DEFAULT_SRC)
+    if primary.error is not None and not scheduled_pair:
+        raise primary.error
     if 'dst' in params and (not isinstance(params['dst'], str) or not params['dst'].strip()):
         raise ValueError('dst must be a nonempty string')
-    dst = get_param(params, 'dst', 'DST_ACCOUNT', DEFAULT_DST_ACCOUNT)
-    scheduled_neo = None
-    if not params and (algoritm, src, dst) == (DEFAULT_ALGORITM, DEFAULT_SRC, DEFAULT_DST_ACCOUNT):
-        scheduled_neo = prepare_strategy('NEO', SCHEDULED_NEO_SRC,
-                                         warn=reporting.print_config_warning)
-    print_launch(algoritm, src, dst)
-    invest_token = get_param(params, 'token', 'INVEST_TOKEN')
-    if invest_token is None:
-        invest_token = os.environ['t_token']
+    try:
+        primary.dst = get_param(params, 'dst', 'DST_ACCOUNT', DEFAULT_DST_ACCOUNT)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        _raise_pass_errors([primary], error)
 
-    remaining = getattr(context, 'get_remaining_time_in_millis', None)
-    budget = {'remaining_time_millis': remaining} if callable(remaining) else {}
-    outcome = _run_sync(prepared, dst, invest_token, budget)
-    if scheduled_neo is not None:
-        print_launch('NEO', SCHEDULED_NEO_SRC, SCHEDULED_NEO_DST)
-        _run_sync(scheduled_neo, SCHEDULED_NEO_DST, invest_token, budget)
+    passes = [primary]
+    if scheduled_pair and primary.dst == DEFAULT_DST_ACCOUNT:
+        scheduled_neo = _CloudPass('scheduled_neo', 'NEO', SCHEDULED_NEO_SRC, SCHEDULED_NEO_DST)
+        scheduled_neo.prepare()
+        passes.append(scheduled_neo)
+    ready = [strategy_pass for strategy_pass in passes if strategy_pass.prepared is not None]
+    if not ready:
+        _raise_pass_errors(passes)
+    try:
+        invest_token, budget = _get_credentials_and_budget(params, context)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        _raise_pass_errors(passes, error)
+
+    for strategy_pass in ready:
+        strategy_pass.execute(invest_token, budget)
+    _raise_pass_errors(passes)
 
     return {
         'statusCode': 200,
         'headers': {
             'Content-Type': 'text/plain',
-            'X-Execution-Outcome': outcome.state.value,
+            'X-Execution-Outcome': primary.outcome.state.value,
         },
         'isBase64Encoded': False,
-        'body': f'Success sync, {prepared.source_display} {dst}!',
+        'body': f'Success sync, {primary.prepared.source_display} {primary.dst}!',
     }
