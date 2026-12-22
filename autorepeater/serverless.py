@@ -1,8 +1,8 @@
 """Yandex Cloud Functions entrypoint."""
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, TypedDict
+from typing import TypedDict, cast
 
 from autorepeater import reporting
 from autorepeater.execution import ExecutionOutcome
@@ -44,19 +44,20 @@ def get_param(params, name, env_name, default=None):
     return default
 
 
-def _run_sync(prepared, dst, token, budget):
+class _RunnerBudget(TypedDict, total=False):
+    """Optional invocation clock forwarded to each Runner."""
+
+    remaining_time_millis: Callable[[], int | float]
+
+
+def _run_sync(prepared: PreparedStrategy, dst: str | None, token: str,
+              budget: _RunnerBudget) -> ExecutionOutcome:
     outcome = Runner(token=token, prepared_strategy=prepared, dst=dst, **budget).run_sync()
     if outcome is None:
         raise RuntimeError('cloud sync returned no execution outcome')
     logger.info('Pass outcome: state=%s stage=%s reason=%s confirmed_orders=%d',
                 outcome.state.value, outcome.stage, outcome.reason, len(outcome.receipts))
     return outcome
-
-
-class _RunnerBudget(TypedDict, total=False):
-    """Optional invocation clock forwarded to each Runner."""
-
-    remaining_time_millis: Callable[[], int | float]
 
 
 @dataclass
@@ -82,8 +83,10 @@ class _CloudPass:
     def execute(self, token: str, budget: _RunnerBudget) -> None:
         """Run the prepared strategy on its destination account."""
         try:
-            print_launch(self.algoritm, self.src, self.dst)
-            self.outcome = _run_sync(self.prepared, self.dst, token, budget)
+            # The handler runs only passes that have prepared a valid source.
+            prepared = cast(PreparedStrategy, self.prepared)
+            print_launch(self.algoritm, cast(str, self.src), self.dst)
+            self.outcome = _run_sync(prepared, self.dst, token, budget)
         except Exception as error:  # pylint: disable=broad-exception-caught
             self._fail('execution', error)
 
@@ -107,7 +110,8 @@ def _raise_pass_errors(passes: list[_CloudPass], common_error: Exception | None 
         raise ExceptionGroup('Cloud strategy passes failed', errors) from None
 
 
-def _get_credentials_and_budget(params: dict[str, Any], context: object) -> tuple[str, _RunnerBudget]:
+def _get_credentials_and_budget(
+        params: Mapping[str, object], context: object) -> tuple[str, _RunnerBudget]:
     invest_token = get_param(params, 'token', 'INVEST_TOKEN')
     if invest_token is None:
         invest_token = os.environ['t_token']
@@ -155,12 +159,15 @@ def handler(event, context):
         strategy_pass.execute(invest_token, budget)
     _raise_pass_errors(passes)
 
+    # With no pass errors, the primary pass produced both values.
+    prepared = cast(PreparedStrategy, primary.prepared)
+    outcome = cast(ExecutionOutcome, primary.outcome)
     return {
         'statusCode': 200,
         'headers': {
             'Content-Type': 'text/plain',
-            'X-Execution-Outcome': primary.outcome.state.value,
+            'X-Execution-Outcome': outcome.state.value,
         },
         'isBase64Encoded': False,
-        'body': f'Success sync, {primary.prepared.source_display} {primary.dst}!',
+        'body': f'Success sync, {prepared.source_display} {primary.dst}!',
     }
