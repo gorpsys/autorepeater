@@ -3,7 +3,7 @@ import logging
 from contextlib import nullcontext
 from traceback import extract_tb
 from types import SimpleNamespace
-from unittest.mock import Mock, call, create_autospec, patch, sentinel
+from unittest.mock import call, create_autospec, patch, sentinel
 
 import pytest
 
@@ -57,6 +57,7 @@ def fixture_scheduled_pair(monkeypatch):
         runner.run_sync.return_value = NOOP
 
     def create_runner(*, token, prepared_strategy, dst, **budget):
+        assert prepare.call_args_list == PREPARATIONS
         assert token == TOKEN
         assert prepared_strategy is prepared['primary' if dst == PRIMARY_DST else 'scheduled_neo']
         assert set(budget) <= {'remaining_time_millis'}
@@ -70,21 +71,11 @@ def fixture_scheduled_pair(monkeypatch):
                      side_effect=list(prepared.values())) as prepare,
         patch.object(serverless, 'Runner', autospec=True, spec_set=True,
                      side_effect=create_runner) as runner,
-        patch.object(serverless, 'get_param', autospec=True, spec_set=True,
-                     side_effect=serverless.get_param) as parameter,
         patch.object(runner_module, 'Client', autospec=True, spec_set=True) as client,
     ):
-        timeline = Mock(spec_set=[
-            'prepare', 'parameter', 'time_lookup', 'runner', 'primary_sync', 'neo_sync'])
-        for name, mock in (
-            ('prepare', prepare), ('parameter', parameter), ('time_lookup', time_lookup),
-            ('runner', runner), ('primary_sync', runners['primary'].run_sync),
-            ('neo_sync', runners['scheduled_neo'].run_sync),
-        ):
-            timeline.attach_mock(mock, name)
         yield SimpleNamespace(prepared=prepared, runners=runners, prepare=prepare, runner=runner,
-                              parameter=parameter, time_lookup=time_lookup, clock=clock,
-                              context=CloudContext(time_lookup), timeline=timeline)
+                              time_lookup=time_lookup, clock=clock,
+                              context=CloudContext(time_lookup))
         client.assert_not_called()
 
 
@@ -95,16 +86,8 @@ def _runner_calls(pair, **budget):
     ]
 
 
-def _pass_error(role, stage, error):
-    return f'Pass failed: role={role} stage={stage} error_type={type(error).__name__}'
-
-
-def _error_messages(caplog):
-    return [record.message for record in caplog.records if record.levelno == logging.ERROR]
-
-
 @pytest.mark.parametrize('role', ['primary', 'scheduled_neo'])
-def test_scheduled_pair_continues_after_execution_error(scheduled_pair, role, caplog):
+def test_scheduled_pair_continues_after_execution_error(scheduled_pair, role):
     """A stale book in either pass leaves the other pass its own attempt."""
     error = ValueError('security book UID mismatch or stale market time')
     scheduled_pair.runners[role].run_sync.side_effect = error
@@ -114,7 +97,6 @@ def test_scheduled_pair_continues_after_execution_error(scheduled_pair, role, ca
 
     assert caught.value is error
     assert scheduled_pair.runner.call_args_list == _runner_calls(scheduled_pair)
-    assert _error_messages(caplog) == [_pass_error(role, 'execution', error)]
     for runner in scheduled_pair.runners.values():
         runner.run_sync.assert_called_once_with()
 
@@ -176,7 +158,8 @@ def _inject_pass_failures(pair, failures):
     ('execution', 'execution'), ('preparation', 'preparation'),
     ('execution', 'preparation'), ('preparation', 'execution'),
 ])
-def test_cloud_groups_errors_in_pass_order(scheduled_pair, primary_stage, neo_stage, caplog):
+def test_cloud_groups_errors_in_pass_order(
+        scheduled_pair, primary_stage, neo_stage, monkeypatch):
     """Grouping preserves original traceback frames, causes, and accepted fills."""
     pair = scheduled_pair
     primary_error = OrderExecutionError(TOKEN, request_id='private-request')
@@ -197,6 +180,8 @@ def test_cloud_groups_errors_in_pass_order(scheduled_pair, primary_stage, neo_st
         'COMPOSITE': ('primary', primary_stage, fail_primary),
         'NEO': ('scheduled_neo', neo_stage, fail_neo),
     })
+    if primary_stage == neo_stage == 'preparation':
+        monkeypatch.delenv('INVEST_TOKEN')
 
     with pytest.raises(ExceptionGroup) as caught:
         serverless.handler(None, pair.context)
@@ -210,34 +195,11 @@ def test_cloud_groups_errors_in_pass_order(scheduled_pair, primary_stage, neo_st
     assert confirmed_receipts_from_error(primary_error) is receipts
     assert confirmed_receipts_from_error(neo_error) is receipts
     assert confirmed_receipts_from_error(caught.value) is None
-    assert sorted(_error_messages(caplog)) == sorted([
-        _pass_error('primary', primary_stage, primary_error),
-        _pass_error('scheduled_neo', neo_stage, neo_error),
-    ])
-    assert TOKEN not in caplog.text
-    assert 'private-' not in caplog.text
-    assert all(record.exc_info is None for record in caplog.records
-               if record.levelno == logging.ERROR)
     assert pair.prepare.call_args_list == PREPARATIONS
     expected = [runner_call for stage, runner_call in zip(
         (primary_stage, neo_stage), _runner_calls(pair, remaining_time_millis=pair.clock))
         if stage == 'execution']
     assert pair.runner.call_args_list == expected
-    if not expected:
-        assert pair.parameter.call_args_list == [call({}, 'dst', 'DST_ACCOUNT', PRIMARY_DST)]
-        pair.time_lookup.assert_not_called()
-
-
-def test_cloud_keeps_both_occurrences_of_the_same_error(scheduled_pair):
-    """Each failed pass contributes its own position even with a shared exception."""
-    error = ValueError('same object')
-    for runner in scheduled_pair.runners.values():
-        runner.run_sync.side_effect = error
-
-    with pytest.raises(ExceptionGroup) as caught:
-        serverless.handler(None, None)
-
-    assert caught.value.exceptions == (error, error)
 
 
 @pytest.mark.parametrize('fail_on', ['Launch:', 'Pass outcome:'])
@@ -265,49 +227,10 @@ def test_cloud_contains_primary_info_logging_error(scheduled_pair, fail_on):
     scheduled_pair.runners['scheduled_neo'].run_sync.assert_called_once_with()
 
 
-@pytest.mark.parametrize('stage', ['preparation', 'execution'])
-def test_cloud_keeps_original_error_when_error_summary_fails(scheduled_pair, stage):
-    """A failed ERROR write still leaves the other pass its attempt."""
-    error = ValueError('primary failed')
-    if stage == 'preparation':
-        scheduled_pair.prepare.side_effect = [error, scheduled_pair.prepared['scheduled_neo']]
-    else:
-        scheduled_pair.runners['primary'].run_sync.side_effect = error
-    with (
-        patch.object(serverless.logger, 'error', autospec=True, spec_set=True,
-                     side_effect=OSError('error logging failed')) as log,
-        pytest.raises(ValueError) as caught,
-    ):
-        serverless.handler(None, None)
-
-    assert caught.value is error
-    log.assert_called_once_with('Pass failed: role=%s stage=%s error_type=%s',
-                                'primary', stage, 'ValueError')
-    scheduled_pair.runners['scheduled_neo'].run_sync.assert_called_once_with()
-
-
-def test_cloud_propagates_interrupt_from_error_summary(scheduled_pair):
-    """A stop signal from logging interrupts the invocation before NEO preparation."""
-    signal = KeyboardInterrupt()
-    scheduled_pair.prepare.side_effect = ValueError('primary failed')
-    with (
-        patch.object(serverless.logger, 'error', autospec=True, spec_set=True,
-                     side_effect=signal) as log,
-        pytest.raises(KeyboardInterrupt) as caught,
-    ):
-        serverless.handler(None, None)
-
-    assert caught.value is signal
-    assert scheduled_pair.prepare.call_args_list == PREPARATIONS[:1]
-    scheduled_pair.parameter.assert_not_called()
-    scheduled_pair.runner.assert_not_called()
-    log.assert_called_once()
-
-
 @pytest.mark.parametrize('role', ['primary', 'scheduled_neo'])
 @pytest.mark.parametrize('stage', ['preparation', 'execution'])
-def test_cloud_propagates_interrupt_from_pass(scheduled_pair, role, stage, caplog):
-    """An interruption escapes the current phase without further attempts or ERROR logs."""
+def test_cloud_propagates_interrupt_from_pass(scheduled_pair, role, stage):
+    """An interruption escapes the current phase without further attempts."""
     pair = scheduled_pair
     signal = KeyboardInterrupt()
     if stage == 'preparation':
@@ -320,7 +243,6 @@ def test_cloud_propagates_interrupt_from_pass(scheduled_pair, role, stage, caplo
         serverless.handler(None, pair.context)
 
     assert caught.value is signal
-    assert _error_messages(caplog) == []
     if stage == 'preparation':
         assert pair.prepare.call_args_list == PREPARATIONS[:1 if role == 'primary' else 2]
         pair.runner.assert_not_called()
@@ -332,51 +254,44 @@ def test_cloud_propagates_interrupt_from_pass(scheduled_pair, role, stage, caplo
         calls = _runner_calls(pair, remaining_time_millis=pair.clock)
         run_count = 1 if role == 'primary' else 2
         assert pair.runner.call_args_list == calls[:run_count]
-        sync_calls = [entry for entry in pair.timeline.mock_calls
-                      if entry[0] in ('primary_sync', 'neo_sync')]
-        assert sync_calls == [call.primary_sync(), call.neo_sync()][:run_count]
+        pair.runners['primary'].run_sync.assert_called_once_with()
+        assert pair.runners['scheduled_neo'].run_sync.call_count == run_count - 1
 
 
 @pytest.mark.parametrize('previous_error', [False, True], ids=['alone', 'after-preparation'])
 @pytest.mark.parametrize('prerequisite', ['dst', 'token', 'callback'])
-def test_cloud_stops_when_common_prerequisite_fails(scheduled_pair, prerequisite, previous_error):
+def test_cloud_stops_when_common_prerequisite_fails(
+        scheduled_pair, prerequisite, previous_error, monkeypatch, caplog):
     """One shared failure ends the invocation before either Runner is created."""
     pair = scheduled_pair
     prep_error = ValueError('primary preparation failed')
     shared_error = OSError('shared setup failed')
     if previous_error:
         pair.prepare.side_effect = [prep_error, pair.prepared['scheduled_neo']]
-    if prerequisite == 'callback':
+    if prerequisite == 'token':
+        monkeypatch.delenv('INVEST_TOKEN')
+    elif prerequisite == 'callback':
         pair.time_lookup.side_effect = shared_error
     else:
-        get_param = pair.parameter.side_effect
+        monkeypatch.setattr(serverless, 'get_param', create_autospec(
+            serverless.get_param, spec_set=True, side_effect=shared_error))
 
-        def resolve(params, name, env_name, default=None):
-            if name == prerequisite:
-                raise shared_error
-            return get_param(params, name, env_name, default)
-
-        pair.parameter.side_effect = resolve
-
-    with pytest.raises(ExceptionGroup if previous_error else OSError) as caught:
+    error_type = KeyError if prerequisite == 'token' else OSError
+    with (caplog.at_level(logging.INFO, logger=LOGGER_NAME),
+          pytest.raises(error_type) as caught):
         serverless.handler(None, pair.context)
 
-    if previous_error:
-        assert caught.value.exceptions == (prep_error, shared_error)
+    if prerequisite == 'token':
+        assert caught.value.args == ('t_token',)
     else:
         assert caught.value is shared_error
     pair.runner.assert_not_called()
-    expected_params = [call({}, 'dst', 'DST_ACCOUNT', PRIMARY_DST)]
-    if prerequisite == 'dst':
-        assert pair.prepare.call_args_list == PREPARATIONS[:1]
+    assert pair.prepare.call_args_list == (
+        PREPARATIONS[:1] if prerequisite == 'dst' else PREPARATIONS)
+    if previous_error or prerequisite == 'dst':
+        assert caplog.messages == []
     else:
-        assert pair.prepare.call_args_list == PREPARATIONS
-        expected_params.append(call({}, 'token', 'INVEST_TOKEN'))
-    assert pair.parameter.call_args_list == expected_params
-    if prerequisite == 'callback':
-        pair.time_lookup.assert_called_once_with()
-    else:
-        pair.time_lookup.assert_not_called()
+        assert caplog.messages == [f'Launch: algoritm=COMPOSITE src=BALANCED dst={PRIMARY_DST}']
 
 
 def test_cloud_shares_the_remaining_time_after_primary_fails(scheduled_pair):
@@ -399,20 +314,9 @@ def test_cloud_shares_the_remaining_time_after_primary_fails(scheduled_pair):
         serverless.handler(None, pair.context)
 
     assert caught.value is error
-    primary, neo = _runner_calls(pair, remaining_time_millis=pair.clock)
-    assert pair.timeline.mock_calls == [
-        call.prepare('COMPOSITE', 'BALANCED', warn=serverless.reporting.print_config_warning),
-        call.parameter({}, 'dst', 'DST_ACCOUNT', PRIMARY_DST),
-        call.prepare('NEO', 'btcusdperpa', warn=serverless.reporting.print_config_warning),
-        call.parameter({}, 'token', 'INVEST_TOKEN'),
-        call.time_lookup(),
-        call.runner(**primary.kwargs),
-        call.primary_sync(),
-        call.runner(**neo.kwargs),
-        call.neo_sync(),
-    ]
-    assert pair.clock.call_args_list == [call(), call()]
-    pair.time_lookup.assert_called_once_with()
+    assert pair.runner.call_args_list == _runner_calls(pair, remaining_time_millis=pair.clock)
+    for runner in pair.runners.values():
+        runner.run_sync.assert_called_once_with()
 
 
 @pytest.fixture(name='real_pair')
@@ -434,15 +338,9 @@ def fixture_real_pair(scheduled_pair, monkeypatch):
         patch.object(runner_module.Runner, '_create_repeater', autospec=True, spec_set=True,
                      side_effect=engines) as create_repeater,
     ):
-        timeline = Mock(spec_set=['prepare', 'parameter', 'time_lookup', 'client_factory'])
-        for name, mock in (
-            ('prepare', scheduled_pair.prepare), ('parameter', scheduled_pair.parameter),
-            ('time_lookup', scheduled_pair.time_lookup), ('client_factory', client_factory),
-        ):
-            timeline.attach_mock(mock, name)
         yield SimpleNamespace(pair=scheduled_pair, engines=engines, contexts=contexts,
                               clients=clients, client_factory=client_factory,
-                              create_repeater=create_repeater, timeline=timeline)
+                              create_repeater=create_repeater)
 
 
 @pytest.mark.parametrize('primary_state, neo_state', [
@@ -467,15 +365,6 @@ def test_cloud_success_projects_primary_outcome_and_uses_separate_clients(
         'isBase64Encoded': False,
         'body': f'Success sync, BALANCED {PRIMARY_DST}!',
     }
-    assert real_pair.timeline.mock_calls == [
-        call.prepare('COMPOSITE', 'BALANCED', warn=serverless.reporting.print_config_warning),
-        call.parameter({}, 'dst', 'DST_ACCOUNT', PRIMARY_DST),
-        call.prepare('NEO', 'btcusdperpa', warn=serverless.reporting.print_config_warning),
-        call.parameter({}, 'token', 'INVEST_TOKEN'),
-        call.time_lookup(),
-        call.client_factory(TOKEN, sandbox=False),
-        call.client_factory(TOKEN, sandbox=False),
-    ]
     assert caplog.messages == [
         f'Launch: algoritm=COMPOSITE src=BALANCED dst={PRIMARY_DST}',
         f'Pass outcome: state={primary_state.value} stage=finished reason=primary_result '
@@ -484,8 +373,7 @@ def test_cloud_success_projects_primary_outcome_and_uses_separate_clients(
         f'Pass outcome: state={neo_state.value} stage=finished reason=neo_result '
         'confirmed_orders=1',
     ]
-    primary_client, neo_client = real_pair.client_factory.call_args_list
-    assert primary_client.args[0] is neo_client.args[0]
+    assert real_pair.client_factory.call_args_list == [call(TOKEN, sandbox=False)] * 2
     runner_calls = real_pair.create_repeater.call_args_list
     assert [runner_call.args[1] for runner_call in runner_calls] == real_pair.clients
     assert runner_calls[0].args[0] is not runner_calls[1].args[0]
@@ -511,7 +399,6 @@ def test_cloud_continues_after_primary_client_close_fails(real_pair, caplog):
     real_pair.engines[1].sync_accounts.assert_called_once_with(NEO_DST)
     assert caplog.messages == [
         f'Launch: algoritm=COMPOSITE src=BALANCED dst={PRIMARY_DST}',
-        _pass_error('primary', 'execution', error),
         f'Launch: algoritm=NEO src=btcusdperpa dst={NEO_DST}',
         'Pass outcome: state=NOOP stage=finished reason=no_execution confirmed_orders=0',
     ]

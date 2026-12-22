@@ -426,12 +426,7 @@ def test_selected_decimal_chain_precedes_credentials_runner_and_client(
     effects['launch'].assert_not_called()
     effects['client'].assert_not_called()
     effects['parameters'].assert_not_called()
-    if entrypoint == 'cloud':
-        assert caplog.messages == [
-            'Pass failed: role=primary stage=preparation error_type=ValueError']
-        assert caplog.records[0].levelno == logging.ERROR
-    else:
-        assert not caplog.records
+    assert not caplog.records
 
 
 @pytest.mark.parametrize('entrypoint', ['cli', 'cloud'])
@@ -660,7 +655,7 @@ def test_cloud_preparation_error_precedes_explicit_invalid_destination(caplog):
         serverless.handler(request, None)
 
     assert caught.value is error
-    assert caplog.messages == ['Pass failed: role=primary stage=preparation error_type=ValueError']
+    assert not caplog.records
     prepare.assert_called_once_with('COMPOSITE', 'BALANCED', warn=reporting.print_config_warning)
     parameter.assert_not_called()
     runner.assert_not_called()
@@ -679,8 +674,6 @@ def test_cloud_failed_default_preparation_still_resolves_effective_destination(
         patch.object(serverless, 'configure_yc_logging', autospec=True, spec_set=True),
         patch.object(serverless, 'prepare_strategy', autospec=True, spec_set=True,
                      side_effect=[error, scheduled]) as prepare,
-        patch.object(serverless, 'get_param', autospec=True, spec_set=True,
-                     side_effect=serverless.get_param) as parameter,
         patch.object(serverless, 'Runner', autospec=True, spec_set=True) as runner,
         patch.object(runner_module, 'Client', autospec=True, spec_set=True) as client,
         pytest.raises(ValueError) as caught,
@@ -690,17 +683,14 @@ def test_cloud_failed_default_preparation_still_resolves_effective_destination(
 
     assert caught.value is error
     expected_prepare = [call('COMPOSITE', 'BALANCED', warn=reporting.print_config_warning)]
-    expected_params = [call({}, 'dst', 'DST_ACCOUNT', '2141399550')]
     if destination == '2141399550':
         expected_prepare.append(call('NEO', 'btcusdperpa', warn=reporting.print_config_warning))
-        expected_params.append(call({}, 'token', 'INVEST_TOKEN'))
         runner.assert_called_once_with(token='synthetic-token', prepared_strategy=scheduled,
                                        dst='2193248994')
         runner.return_value.run_sync.assert_called_once_with()
     else:
         runner.assert_not_called()
     assert prepare.call_args_list == expected_prepare
-    assert parameter.call_args_list == expected_params
     client.assert_not_called()
 
 

@@ -1,8 +1,7 @@
 """Yandex Cloud Functions entrypoint."""
 import os
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from typing import Any, Never, TypedDict, cast, overload
+from typing import Any, TypedDict
 
 from autorepeater import reporting
 from autorepeater.execution import ExecutionOutcome
@@ -60,64 +59,39 @@ def _run_sync(prepared: PreparedStrategy, dst: str | None, token: Any,
     return outcome
 
 
-@dataclass
-class _CloudPass:
-    """Preparation and execution state for one selected cloud strategy."""
-
-    role: str
-    algoritm: str
-    src: str | None
-    dst: str | None = None
-    prepared: PreparedStrategy | None = field(init=False, default=None)
-    outcome: ExecutionOutcome | None = field(init=False, default=None)
-    error: Exception | None = field(init=False, default=None)
-
-    def prepare(self) -> None:
-        """Validate the selected config before any Runner is created."""
-        try:
-            self.prepared = prepare_strategy(
-                self.algoritm, self.src, warn=reporting.print_config_warning)
-        except Exception as error:  # pylint: disable=broad-exception-caught
-            self._fail('preparation', error)
-
-    def execute(self, token: Any, budget: _RunnerBudget) -> None:
-        """Run the prepared strategy on its destination account."""
-        try:
-            # The handler runs only passes that have prepared a valid source.
-            prepared = cast(PreparedStrategy, self.prepared)
-            print_launch(self.algoritm, cast(str, self.src), self.dst)
-            self.outcome = _run_sync(prepared, self.dst, token, budget)
-        except Exception as error:  # pylint: disable=broad-exception-caught
-            self._fail('execution', error)
-
-    def _fail(self, stage: str, error: Exception) -> None:
-        self.error = error
-        try:
-            logger.error('Pass failed: role=%s stage=%s error_type=%s',
-                         self.role, stage, type(error).__name__)
-        except Exception:  # pylint: disable=broad-exception-caught
-            # A logging failure must leave the original pass error in place.
-            pass
+def _prepare_pass(algoritm: str, src: str | None) -> PreparedStrategy | Exception:
+    try:
+        return prepare_strategy(algoritm, src, warn=reporting.print_config_warning)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        return error
 
 
-@overload
-def _raise_pass_errors(passes: list[_CloudPass], common_error: Exception) -> Never:
-    ...
+def _run_primary(prepared: PreparedStrategy | Exception, dst: str, token: Any,
+                 budget: _RunnerBudget) -> ExecutionOutcome | Exception:
+    if isinstance(prepared, Exception):
+        return prepared
+    try:
+        return _run_sync(prepared, dst, token, budget)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        return error
 
 
-@overload
-def _raise_pass_errors(passes: list[_CloudPass]) -> None:
-    ...
+def _run_scheduled_neo(prepared: PreparedStrategy | Exception | None, token: Any,
+                       budget: _RunnerBudget) -> Exception | None:
+    if prepared is None or isinstance(prepared, Exception):
+        return prepared
+    try:
+        print_launch('NEO', SCHEDULED_NEO_SRC, SCHEDULED_NEO_DST)
+        _run_sync(prepared, SCHEDULED_NEO_DST, token, budget)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        return error
+    return None
 
 
-def _raise_pass_errors(passes: list[_CloudPass], common_error: Exception | None = None) -> None:
-    errors = [strategy_pass.error for strategy_pass in passes if strategy_pass.error is not None]
-    if common_error is not None:
-        errors.append(common_error)
-    if len(errors) == 1:
-        raise errors[0]
-    if errors:
-        raise ExceptionGroup('Cloud strategy passes failed', errors) from None
+def _strategy_error(primary_error: Exception, neo_error: Exception | None) -> Exception:
+    if neo_error is None:
+        return primary_error
+    return ExceptionGroup('Cloud strategy passes failed', [primary_error, neo_error])
 
 
 def _get_credentials_and_budget(
@@ -141,43 +115,42 @@ def handler(event, context):
         else os.environ.get('ALGORITM', DEFAULT_ALGORITM))
     default_src = DEFAULT_SRC if algoritm == DEFAULT_ALGORITM else None
     src = params['src'] if 'src' in params else os.environ.get('SRC_ACCOUNT', default_src)
-    primary = _CloudPass('primary', algoritm, src)
-    primary.prepare()
+    primary = _prepare_pass(algoritm, src)
     scheduled_pair = not params and (algoritm, src) == (DEFAULT_ALGORITM, DEFAULT_SRC)
-    if primary.error is not None and not scheduled_pair:
-        raise primary.error
+    if isinstance(primary, Exception) and not scheduled_pair:
+        raise primary
     if 'dst' in params and (not isinstance(params['dst'], str) or not params['dst'].strip()):
         raise ValueError('dst must be a nonempty string')
-    try:
-        primary.dst = get_param(params, 'dst', 'DST_ACCOUNT', DEFAULT_DST_ACCOUNT)
-    except Exception as error:  # pylint: disable=broad-exception-caught
-        _raise_pass_errors([primary], error)
+    dst = get_param(params, 'dst', 'DST_ACCOUNT', DEFAULT_DST_ACCOUNT)
+    scheduled_neo = None
+    if scheduled_pair and dst == DEFAULT_DST_ACCOUNT:
+        scheduled_neo = _prepare_pass('NEO', SCHEDULED_NEO_SRC)
 
-    passes = [primary]
-    if scheduled_pair and primary.dst == DEFAULT_DST_ACCOUNT:
-        scheduled_neo = _CloudPass('scheduled_neo', 'NEO', SCHEDULED_NEO_SRC, SCHEDULED_NEO_DST)
-        scheduled_neo.prepare()
-        passes.append(scheduled_neo)
-    ready = [strategy_pass for strategy_pass in passes if strategy_pass.prepared is not None]
-    if not ready:
-        _raise_pass_errors(passes)
-    try:
-        invest_token, budget = _get_credentials_and_budget(params, context)
-    except Exception as error:  # pylint: disable=broad-exception-caught
-        _raise_pass_errors(passes, error)
+    if not isinstance(primary, Exception):
+        try:
+            print_launch(algoritm, str(src), dst)
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            primary = error
+    if isinstance(primary, Exception) and (
+            scheduled_neo is None or isinstance(scheduled_neo, Exception)):
+        raise _strategy_error(primary, scheduled_neo)
 
-    for strategy_pass in ready:
-        strategy_pass.execute(invest_token, budget)
-    _raise_pass_errors(passes)
+    invest_token, budget = _get_credentials_and_budget(params, context)
+    outcome = _run_primary(primary, dst, invest_token, budget)
+    neo_error = _run_scheduled_neo(scheduled_neo, invest_token, budget)
+    if isinstance(outcome, Exception):
+        raise _strategy_error(outcome, neo_error)
+    if neo_error is not None:
+        raise neo_error
 
     # With no pass errors, the primary pass produced both values.
+    assert not isinstance(primary, Exception)
     return {
         'statusCode': 200,
         'headers': {
             'Content-Type': 'text/plain',
-            'X-Execution-Outcome': cast(ExecutionOutcome, primary.outcome).state.value,
+            'X-Execution-Outcome': outcome.state.value,
         },
         'isBase64Encoded': False,
-        'body': (f'Success sync, {cast(PreparedStrategy, primary.prepared).source_display}'
-                 f' {primary.dst}!'),
+        'body': f'Success sync, {primary.source_display} {dst}!',
     }
