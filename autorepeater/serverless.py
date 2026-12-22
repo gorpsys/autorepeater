@@ -2,7 +2,7 @@
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TypedDict, cast
+from typing import Any, Never, TypedDict, cast, overload
 
 from autorepeater import reporting
 from autorepeater.execution import ExecutionOutcome
@@ -50,7 +50,7 @@ class _RunnerBudget(TypedDict, total=False):
     remaining_time_millis: Callable[[], int | float]
 
 
-def _run_sync(prepared: PreparedStrategy, dst: str | None, token: str,
+def _run_sync(prepared: PreparedStrategy, dst: str | None, token: Any,
               budget: _RunnerBudget) -> ExecutionOutcome:
     outcome = Runner(token=token, prepared_strategy=prepared, dst=dst, **budget).run_sync()
     if outcome is None:
@@ -80,7 +80,7 @@ class _CloudPass:
         except Exception as error:  # pylint: disable=broad-exception-caught
             self._fail('preparation', error)
 
-    def execute(self, token: str, budget: _RunnerBudget) -> None:
+    def execute(self, token: Any, budget: _RunnerBudget) -> None:
         """Run the prepared strategy on its destination account."""
         try:
             # The handler runs only passes that have prepared a valid source.
@@ -100,6 +100,16 @@ class _CloudPass:
             pass
 
 
+@overload
+def _raise_pass_errors(passes: list[_CloudPass], common_error: Exception) -> Never:
+    ...
+
+
+@overload
+def _raise_pass_errors(passes: list[_CloudPass]) -> None:
+    ...
+
+
 def _raise_pass_errors(passes: list[_CloudPass], common_error: Exception | None = None) -> None:
     errors = [strategy_pass.error for strategy_pass in passes if strategy_pass.error is not None]
     if common_error is not None:
@@ -111,7 +121,8 @@ def _raise_pass_errors(passes: list[_CloudPass], common_error: Exception | None 
 
 
 def _get_credentials_and_budget(
-        params: Mapping[str, object], context: object) -> tuple[str, _RunnerBudget]:
+        params: Mapping[str, object], context: object) -> tuple[Any, _RunnerBudget]:
+    """Resolve the raw query or environment credential and the invocation clock."""
     invest_token = get_param(params, 'token', 'INVEST_TOKEN')
     if invest_token is None:
         invest_token = os.environ['t_token']
@@ -160,14 +171,13 @@ def handler(event, context):
     _raise_pass_errors(passes)
 
     # With no pass errors, the primary pass produced both values.
-    prepared = cast(PreparedStrategy, primary.prepared)
-    outcome = cast(ExecutionOutcome, primary.outcome)
     return {
         'statusCode': 200,
         'headers': {
             'Content-Type': 'text/plain',
-            'X-Execution-Outcome': outcome.state.value,
+            'X-Execution-Outcome': cast(ExecutionOutcome, primary.outcome).state.value,
         },
         'isBase64Encoded': False,
-        'body': f'Success sync, {prepared.source_display} {primary.dst}!',
+        'body': (f'Success sync, {cast(PreparedStrategy, primary.prepared).source_display}'
+                 f' {primary.dst}!'),
     }
