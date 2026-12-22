@@ -1,6 +1,8 @@
 """Yandex Cloud Functions entrypoint."""
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any, TypedDict
 
 from autorepeater import reporting
 from autorepeater.execution import ExecutionOutcome
@@ -51,6 +53,12 @@ def _run_sync(prepared, dst, token, budget):
     return outcome
 
 
+class _RunnerBudget(TypedDict, total=False):
+    """Optional invocation clock forwarded to each Runner."""
+
+    remaining_time_millis: Callable[[], int | float]
+
+
 @dataclass
 class _CloudPass:
     """Preparation and execution state for one selected cloud strategy."""
@@ -63,7 +71,7 @@ class _CloudPass:
     outcome: ExecutionOutcome | None = field(init=False, default=None)
     error: Exception | None = field(init=False, default=None)
 
-    def prepare(self):
+    def prepare(self) -> None:
         """Validate the selected config before any Runner is created."""
         try:
             self.prepared = prepare_strategy(
@@ -71,7 +79,7 @@ class _CloudPass:
         except Exception as error:  # pylint: disable=broad-exception-caught
             self._fail('preparation', error)
 
-    def execute(self, token, budget):
+    def execute(self, token: str, budget: _RunnerBudget) -> None:
         """Run the prepared strategy on its destination account."""
         try:
             print_launch(self.algoritm, self.src, self.dst)
@@ -79,7 +87,7 @@ class _CloudPass:
         except Exception as error:  # pylint: disable=broad-exception-caught
             self._fail('execution', error)
 
-    def _fail(self, stage, error):
+    def _fail(self, stage: str, error: Exception) -> None:
         self.error = error
         try:
             logger.error('Pass failed: role=%s stage=%s error_type=%s',
@@ -89,7 +97,7 @@ class _CloudPass:
             pass
 
 
-def _raise_pass_errors(passes, common_error=None):
+def _raise_pass_errors(passes: list[_CloudPass], common_error: Exception | None = None) -> None:
     errors = [strategy_pass.error for strategy_pass in passes if strategy_pass.error is not None]
     if common_error is not None:
         errors.append(common_error)
@@ -99,12 +107,12 @@ def _raise_pass_errors(passes, common_error=None):
         raise ExceptionGroup('Cloud strategy passes failed', errors) from None
 
 
-def _get_credentials_and_budget(params, context):
+def _get_credentials_and_budget(params: dict[str, Any], context: object) -> tuple[str, _RunnerBudget]:
     invest_token = get_param(params, 'token', 'INVEST_TOKEN')
     if invest_token is None:
         invest_token = os.environ['t_token']
     remaining = getattr(context, 'get_remaining_time_in_millis', None)
-    budget = {'remaining_time_millis': remaining} if callable(remaining) else {}
+    budget: _RunnerBudget = {'remaining_time_millis': remaining} if callable(remaining) else {}
     return invest_token, budget
 
 
